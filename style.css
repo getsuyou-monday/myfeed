@@ -75,21 +75,48 @@ main{max-width:720px;margin:0 auto;padding:12px 12px 40px;min-height:70vh}
 
 /* player */
 #player{position:fixed;inset:0;z-index:20;background:#000;color:#fff;display:flex;flex-direction:column;padding-top:env(safe-area-inset-top)}
-.pbar{display:flex;justify-content:flex-end;padding:4px 6px}
+.pbar{display:flex;align-items:center;padding:4px 6px}
+.pbar .grow{flex:1}
 .pbar .icon:active{background:#222}
 .pframe{position:relative;width:100%;aspect-ratio:16/9;max-height:70vh;background:#000}
 .pframe iframe,#ytp{position:absolute;inset:0;width:100%;height:100%;border:0}
 #pend{position:absolute;inset:0;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px}
 #pend button{min-width:160px;min-height:44px;border-radius:22px;border:1px solid #555;background:#111;color:#fff}
+#poster{position:absolute;inset:0;background:#000;z-index:1}
+#poster img{width:100%;height:100%;object-fit:contain}
+#shield{position:absolute;inset:0;z-index:2}
+#ctl{position:absolute;inset:0;z-index:3;display:flex;flex-direction:column;justify-content:space-between;pointer-events:none;opacity:0;transition:opacity .2s;background:linear-gradient(transparent 55%,rgba(0,0,0,.65))}
+.pframe.show #ctl{opacity:1}
+.pframe.show #ctl button,.pframe.show #ctl input{pointer-events:auto}
+#ctl .mid{flex:1;display:flex;align-items:center;justify-content:center;gap:28px}
+.cb{width:56px;height:56px;border-radius:50%;border:0;background:rgba(0,0,0,.45);color:#fff;display:grid;place-items:center}
+.cb.big{width:72px;height:72px}
+#ctl .bot{display:flex;align-items:center;gap:8px;padding:4px 8px 6px;color:#fff;font-size:12px;font-variant-numeric:tabular-nums}
+#cTime{flex:none}
+#cSeek{flex:1;accent-color:#ff0033;height:28px}
+.cs{flex:none;min-width:40px;height:40px;border:0;border-radius:8px;background:none;color:#fff;font-weight:700;font-size:13px;display:grid;place-items:center}
+#pend{z-index:4}
 .pframe:fullscreen{max-height:none;aspect-ratio:auto;width:100%;height:100%}
 /* スマホを横にしたら動画を画面いっぱいに */
 @media (orientation:landscape) and (max-height:560px){
-  #player{padding:0}
-  .pbar{position:absolute;top:0;right:0;z-index:3;padding:2px}
-  .pbar .icon{background:rgba(0,0,0,.45)}
-  .pframe{height:100vh;max-height:none;aspect-ratio:auto}
-  .pinfo{display:none}
+  #player:not(.mini){padding:0}
+  #player:not(.mini) .pbar{position:absolute;top:0;left:0;right:0;z-index:5;padding:2px;pointer-events:none}
+  #player:not(.mini) .pbar .icon{background:rgba(0,0,0,.45);pointer-events:auto}
+  #player:not(.mini) .pframe{height:100vh;max-height:none;aspect-ratio:auto}
+  #player:not(.mini) .pinfo{display:none}
 }
+/* ミニプレーヤー：右下に小さく */
+#player.mini{display:block;inset:auto;right:10px;bottom:calc(12px + env(safe-area-inset-bottom));width:min(56vw,360px);height:calc(min(56vw,360px) * 9 / 16);padding:0;border-radius:12px;overflow:hidden;box-shadow:0 8px 28px rgba(0,0,0,.45);z-index:25}
+#player.mini .pinfo,#player.mini #btnMin,#player.mini #ctl .bot,#player.mini #cBack,#player.mini #cFwd{display:none}
+#player.mini .pbar{position:absolute;top:0;right:0;z-index:5;padding:0}
+#player.mini .pbar .icon{width:36px;height:36px;background:rgba(0,0,0,.5)}
+#player.mini .pframe{max-height:none;height:100%;aspect-ratio:auto}
+#player.mini .cb.big{width:44px;height:44px}
+#player.mini .cb.big svg{width:26px;height:26px}
+#player.mini #ctl{background:none}
+#player.mini #pend p{display:none}
+#player.mini #pend button{min-width:0;min-height:34px;padding:0 12px;font-size:13px}
+body.has-mini main{padding-bottom:calc(40vw + 40px)}
 .pinfo{padding:14px 16px;max-width:720px}
 .pinfo h2{font-size:17px;line-height:1.4;margin:0 0 4px}
 .pinfo p{margin:0;color:#aaa;font-size:14px}

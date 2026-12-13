@@ -56,13 +56,14 @@ async function loadVideos() {
   await new Promise(res => {
     try {
       const q = d.transaction('videos').objectStore('videos').getAll();
-      q.onsuccess = () => { q.result.forEach(v => V.set(v.id, v)); res(); };
+      q.onsuccess = () => { q.result.forEach(v => V.set(v.id, v)); vver++; res(); };
       q.onerror = res;
     } catch { res(); }
   });
 }
 async function putVideos(list) {
   list.forEach(v => V.set(v.id, v));
+  if (list.length) vver++;
   const d = await db(); if (!d || !list.length) return;
   await new Promise(res => {
     try {
@@ -75,6 +76,7 @@ async function putVideos(list) {
 async function deleteChannelVideos(chId) {
   const ids = [...V.values()].filter(v => v.ch === chId).map(v => v.id);
   ids.forEach(id => V.delete(id));
+  vver++;
   const d = await db(); if (!d || !ids.length) return;
   await new Promise(res => {
     try {
@@ -199,7 +201,22 @@ function vec(v) {
 const searchText = v => v._s ||= norm([v.title, v.tags.join(' '), v.chTitle, v.desc].join('\n'));
 
 const isShort = v => !v.live && !v.sched && v.dur > 0 && v.dur <= 180;
-const pool = (chIds) => [...V.values()].filter(v => chIds.has(v.ch) && !(S.hideShorts && isShort(v)));
+// チャンネルの動画を新しい順に。結果は使い回す（動画が増えたら作り直す）
+let vver = 0;
+const poolCache = new Map();
+function pool(chIds) {
+  const key = [...chIds].sort().join() + '|' + vver + '|' + S.hideShorts;
+  let p = poolCache.get(key);
+  if (!p) {
+    p = [];
+    for (const v of V.values()) if (chIds.has(v.ch) && !(S.hideShorts && isShort(v))) p.push(v);
+    p.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0)); // 日付は文字列のまま比べる（速い）
+    if (poolCache.size > 20) poolCache.clear();
+    poolCache.set(key, p);
+  }
+  return p;
+}
+const RECENT = 3000; // おすすめの計算に使う動画の数（新しい順）
 
 /* ---------- 見た履歴とおすすめ ---------- */
 const hist = () => ls.get(HIST, []);
@@ -237,14 +254,16 @@ async function importYtHistory(file) {
 
 // 視聴履歴から「好み」を作り、動画ごとの近さを返す（履歴がなければ null）
 let tasteCache = { key: '', val: null };
+const tasteKey = chIds => [...chIds].sort().join() + '|' + watched().size + '|' + hist()[0] + '|' + vver + '|' + S.hideShorts;
+const tasteReady = chIds => tasteCache.key === tasteKey(chIds);
 function taste(chIds) {
-  const key = [...chIds].sort().join() + '|' + watched().size + '|' + hist()[0] + '|' + V.size + '|' + S.hideShorts;
+  const key = tasteKey(chIds);
   if (tasteCache.key === key) return tasteCache.val;
   let val = null;
   const seen = [...new Set([...hist(), ...ytHist()])].map(id => V.get(id)).filter(v => v && chIds.has(v.ch)).slice(0, 20);
   if (seen.length) {
-    // 言葉の珍しさ（どの動画にも出てくる言葉は重視しない）
-    const all = pool(chIds), df = new Map();
+    // 言葉の珍しさ（どの動画にも出てくる言葉は重視しない）。重くならないよう新しい順に一定数だけで数える
+    const all = pool(chIds).slice(0, RECENT), df = new Map();
     all.forEach(v => vec(v).forEach((_, w) => df.set(w, (df.get(w) || 0) + 1)));
     const N = all.length || 1, idf = w => { const d = df.get(w) || 1; return d > N * 0.5 ? 0 : Math.log(1 + N / d); };
     // 最近見たものほど強く
@@ -260,11 +279,18 @@ function taste(chIds) {
   return val;
 }
 
+let recCache = { key: '', val: [] };
 function recommend(t, limit = 60) {
   const chIds = new Set(t.channels.map(c => c.id));
+  const rk = tasteKey(chIds) + '|' + limit;
+  if (recCache.key === rk) return recCache.val;
+  recCache = { key: rk, val: recommend0(chIds, limit) };
+  return recCache.val;
+}
+function recommend0(chIds, limit) {
   const sim = taste(chIds); if (!sim) return [];
   const w = watched(), now = Date.now();
-  const scored = pool(chIds).filter(v => !w.has(v.id) && !v.sched).map(v => {
+  const scored = pool(chIds).slice(0, RECENT).filter(v => !w.has(v.id) && !v.sched).map(v => {
     const s = sim(v) * (1 + 0.3 * Math.exp(-(now - new Date(v.at)) / 864e5 / 60));
     return { v, s };
   }).filter(o => o.s > 0.4).sort((a, b) => b.s - a.s);
@@ -313,7 +339,7 @@ function feedHtml(t, err) {
   if (!t.channels.length) return html + `<div class="empty"><p>このテーマにはまだチャンネルが登録されていません。</p><button class="btn ghost" data-act="settings">チャンネルを追加</button></div>`;
   if (!S.apiKey) return html + `<div class="empty"><p>新着を表示するには、設定でAPIキーを入れてね。</p><button class="btn ghost" data-act="settings">設定を開く</button></div>`;
   const chIds = new Set(t.channels.map(c => c.id));
-  const latest = pool(chIds).sort((a, b) => new Date(b.at) - new Date(a.at));
+  const latest = pool(chIds);
   if (!latest.length) return html + `<div class="empty"><p>${loading ? '読み込み中…' : '更新ボタンで読み込みます'}</p></div>`;
   const view = S.recs ? S.view : 'new';
   if (S.recs) html += `<div class="seg" role="tablist" aria-label="表示">
@@ -321,6 +347,11 @@ function feedHtml(t, err) {
       <button role="tab" data-view="recs" aria-selected="${view === 'recs'}">おすすめ</button></div>`;
   let items = latest;
   if (view === 'recs') {
+    // 初回の計算は少し重いので、先に「計算中」を出してから計算する
+    if (!tasteReady(chIds)) {
+      setTimeout(() => { taste(chIds); if (mode === 'feed' && S.view === 'recs') render(); }, 30);
+      return html + `<div class="empty"><p>おすすめを計算中…</p></div>`;
+    }
     items = recommend(t).map(o => o.v);
     if (!items.length) return html + `<div class="empty"><p>${taste(chIds) ? '似ている動画が見つかりませんでした。' : 'このテーマの動画をまだ見ていません。何本か見ると、ここに似ている動画が並びます。'}</p></div>`;
   }
@@ -366,7 +397,7 @@ function renderResults() {
     const ss = res.map(r => sim(r[1])), mx = Math.max(...ss) || 1;
     res.forEach((r, i) => { r[0] += 5 * ss[i] / mx; });
   }
-  res.sort((a, b) => b[0] - a[0] || new Date(b[1].at) - new Date(a[1].at));
+  res.sort((a, b) => b[0] - a[0] || (a[1].at < b[1].at ? 1 : a[1].at > b[1].at ? -1 : 0));
   const nCh = chIds.size;
   box.innerHTML = ps + `<p class="note">${res.length}件</p>` +
     (res.length ? `<div class="list">${res.slice(0, qShown).map(r => rowHtml(r[1])).join('')}</div>` : '') +
@@ -497,28 +528,63 @@ function savePos() {
     setPos(currentVid, player.getCurrentTime(), v?.dur || player.getDuration?.());
   } catch {}
 }
+// ミニプレーヤー：再生を止めずに右下へ縮める／元に戻す
+const isMini = () => $('#player').classList.contains('mini');
+function minimizePlayer(fromPop) {
+  if ($('#player').hidden || isMini()) return;
+  exitFull();
+  $('#player').classList.add('mini');
+  document.body.classList.add('has-mini');
+  document.body.style.overflow = '';
+  if (!fromPop && history.state?.player) { ignorePop = true; history.back(); }
+  showCtl(!isPlaying());
+  if (mode === 'feed') render();
+}
+function expandPlayer() {
+  if (!isMini()) return;
+  $('#player').classList.remove('mini');
+  document.body.classList.remove('has-mini');
+  document.body.style.overflow = 'hidden';
+  history.pushState({ player: 1 }, '');
+  showCtl(!isPlaying());
+}
+let ignorePop = false;
+
 async function openPlayer(id) {
   const v = V.get(id); if (!v) return;
+  if (isMini()) { $('#player').classList.remove('mini'); document.body.classList.remove('has-mini'); }
+  else if (!$('#player').hidden && history.state?.player) history.replaceState({ player: 1 }, ''); // 念のため二重に積まない
+  savePos();
   currentVid = id;
   addHist(id);
   const start = v.live ? 0 : posOf(id);
   $('#ptitle').textContent = v.title;
   $('#pch').textContent = v.chTitle + ' ・ ' + when(v) + (start ? ` ・ ${fmtDur(start)}から再生` : '');
   $('#pend').hidden = true; $('#perr').hidden = true;
+  $('#poster img').src = 'https://i.ytimg.com/vi/' + encodeURIComponent(id) + '/hqdefault.jpg';
+  $('#poster').hidden = false; setPlayIcon(false); showCtl(true);
+  $('#cSeek').hidden = !!v.live; rate = 1; $('#cRate').textContent = '1x';
+  const wasOpen = !$('#player').hidden && history.state?.player;
   $('#player').hidden = false;
   document.body.style.overflow = 'hidden';
-  history.pushState({ player: 1 }, '');
+  if (!wasOpen) history.pushState({ player: 1 }, '');
   await loadYTApi();
   clearInterval(posT); posT = setInterval(savePos, 5000);
+  clearInterval(tickT); tickT = setInterval(tick, 500);
   if (player) { player.loadVideoById({ videoId: id, startSeconds: start }); return; }
   player = new YT.Player('ytp', {
     host: 'https://www.youtube-nocookie.com',
     videoId: id,
-    playerVars: { autoplay: 1, playsinline: 1, rel: 0, modestbranding: 1, iv_load_policy: 3, fs: 1, start },
+    // YouTube 側の操作ボタンは出さない（押すと YouTube に飛ぶ部分があるため）。操作は自前のボタンで
+    playerVars: { autoplay: 1, playsinline: 1, rel: 0, controls: 0, disablekb: 1, fs: 0, modestbranding: 1, iv_load_policy: 3, start },
     events: {
       onStateChange: e => {
-        if (e.data === 0) { setPos(currentVid, 0); $('#pend').hidden = false; exitFull(); }
-        if (e.data === 2) savePos(); // 一時停止したとき
+        const s = e.data;
+        if (s === 1) { $('#poster').hidden = true; setPlayIcon(true); showCtl(false); }
+        if (s === 5 || s === -1) { $('#poster').hidden = false; setPlayIcon(false); showCtl(true); }
+        if (s === 2) { setPlayIcon(false); showCtl(true); }
+        if (s === 0) { setPos(currentVid, 0); $('#pend').hidden = false; $('#poster').hidden = false; setPlayIcon(false); exitFull(); }
+        if (s === 2) savePos(); // 一時停止したとき
       },
       onError: () => {
         const el = $('#perr');
@@ -528,6 +594,59 @@ async function openPlayer(id) {
     }
   });
 }
+/* 自前の操作ボタン */
+let tickT = null, hideT = null, rate = 1, seeking = false, lastTap = 0;
+const RATES = [1, 1.25, 1.5, 2, 0.75];
+const isPlaying = () => { try { return player?.getPlayerState?.() === 1; } catch { return false; } };
+function setPlayIcon(playing) {
+  $('#cPlayIcon').setAttribute('d', playing ? 'M7 5h3.5v14H7zM13.5 5H17v14h-3.5z' : 'M8 5v14l11-7z');
+  $('#cPlay').setAttribute('aria-label', playing ? '一時停止' : '再生');
+}
+function showCtl(stay) {
+  const f = $('.pframe'); f.classList.add('show');
+  clearTimeout(hideT);
+  if (!stay) hideT = setTimeout(() => { if (isPlaying() && !seeking) f.classList.remove('show'); }, 3000);
+}
+function tick() {
+  if (!player?.getCurrentTime || $('#player').hidden) return;
+  try {
+    const t = player.getCurrentTime() || 0, d = player.getDuration() || V.get(currentVid)?.dur || 0;
+    const sk = $('#cSeek');
+    if (!seeking) { sk.max = Math.max(1, Math.floor(d)); sk.value = Math.floor(t); }
+    $('#cTime').textContent = fmtDur(Math.floor(seeking ? +sk.value : t)) + ' / ' + fmtDur(Math.floor(d));
+  } catch {}
+}
+function skip(sec) {
+  if (!player?.getCurrentTime) return;
+  player.seekTo(Math.max(0, player.getCurrentTime() + sec), true);
+  showCtl(!isPlaying()); tick();
+}
+function togglePlay() {
+  if (!player?.getPlayerState) return;
+  if (isPlaying()) player.pauseVideo(); else player.playVideo();
+}
+$('#cPlay').addEventListener('click', togglePlay);
+$('#cBack').addEventListener('click', () => skip(-10));
+$('#cFwd').addEventListener('click', () => skip(10));
+$('#cRate').addEventListener('click', () => {
+  rate = RATES[(RATES.indexOf(rate) + 1) % RATES.length];
+  try { player?.setPlaybackRate(rate); } catch {}
+  $('#cRate').textContent = rate + 'x'; showCtl(!isPlaying());
+});
+const seekEl = $('#cSeek');
+seekEl.addEventListener('input', () => { seeking = true; showCtl(true); tick(); });
+seekEl.addEventListener('change', () => { player?.seekTo(+seekEl.value, true); seeking = false; showCtl(!isPlaying()); });
+// 動画をタップ：操作ボタンの表示切り替え。左右をダブルタップ：10秒移動
+$('#shield').addEventListener('click', e => {
+  if (isMini()) return expandPlayer();
+  const now = Date.now(), r = e.currentTarget.getBoundingClientRect(), x = (e.clientX - r.left) / r.width;
+  if (now - lastTap < 300 && (x < 0.35 || x > 0.65)) { skip(x < 0.35 ? -10 : 10); lastTap = 0; return; }
+  lastTap = now;
+  const f = $('.pframe');
+  if (f.classList.contains('show') && isPlaying()) { f.classList.remove('show'); clearTimeout(hideT); }
+  else showCtl(!isPlaying());
+});
+
 // 自前の全画面ボタン：動画部分を全画面にして横向きに固定
 async function enterFull() {
   const el = $('.pframe');
@@ -545,11 +664,13 @@ document.addEventListener('fullscreenchange', () => {
 
 function closePlayer(fromPop) {
   if ($('#player').hidden) return;
-  savePos(); clearInterval(posT); exitFull();
+  savePos(); clearInterval(posT); clearInterval(tickT); exitFull();
   try { player?.stopVideo(); } catch {}
+  const wasMini = isMini();
   $('#player').hidden = true;
+  $('#player').classList.remove('mini'); document.body.classList.remove('has-mini');
   document.body.style.overflow = '';
-  if (!fromPop && history.state?.player) history.back();
+  if (!fromPop && !wasMini && history.state?.player) { ignorePop = true; history.back(); }
   if (mode === 'feed') render(); // おすすめを更新
 }
 
@@ -737,6 +858,7 @@ $('#btnSClose').addEventListener('click', () => closeSettings());
 $('#btnClose').addEventListener('click', () => closePlayer());
 $('#btnClose2').addEventListener('click', () => closePlayer());
 $('#btnFull').addEventListener('click', enterFull);
+$('#btnMin').addEventListener('click', () => minimizePlayer());
 $('#btnReplay').addEventListener('click', () => { $('#pend').hidden = true; player?.seekTo(0); player?.playVideo(); });
 $('#sbody').addEventListener('submit', onSettingsSubmit);
 $('#sbody').addEventListener('click', onSettingsClick);
@@ -758,7 +880,8 @@ $('#sbody').addEventListener('change', async e => {
 });
 // Androidの「戻る」で一番上の画面だけ閉じる
 window.addEventListener('popstate', () => {
-  if (!$('#player').hidden) return closePlayer(true);
+  if (ignorePop) { ignorePop = false; return; }
+  if (!$('#player').hidden && !isMini()) return minimizePlayer(true); // 「戻る」は閉じずに小さくする
   if (!$('#settings').hidden) return closeSettings(true);
   if (mode === 'search') return closeSearch(true);
 });
@@ -781,5 +904,12 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catc
 load();
 if (!S.current && S.themes[0]) S.current = S.themes[0].id;
 render();
-loadVideos().then(async () => { render(); await refresh(false); backfill(); });
+loadVideos().then(async () => {
+  render();
+  await refresh(false);
+  // 手が空いたときに、おすすめ・検索の並び替え用の計算を先に済ませておく
+  const warm = () => { const t = theme(); if (t) taste(new Set(t.channels.map(c => c.id))); };
+  (window.requestIdleCallback || (f => setTimeout(f, 1500)))(warm, { timeout: 4000 });
+  backfill();
+});
 }

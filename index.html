@@ -9,7 +9,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=6">
+<link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
 <header id="top">
@@ -29,14 +29,34 @@
 
 <div id="player" hidden>
   <div class="pbar">
-    <button id="btnFull" class="icon" aria-label="横向きの全画面">
-      <svg viewBox="0 0 24 24" width="22" height="22"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+    <button id="btnMin" class="icon" aria-label="小さくする">
+      <svg viewBox="0 0 24 24" width="26" height="26"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6"/></svg>
     </button>
+    <span class="grow"></span>
     <button id="btnClose" class="icon" aria-label="閉じる">
       <svg viewBox="0 0 24 24" width="24" height="24"><path stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></svg>
     </button>
   </div>
-  <div class="pframe"><div id="ytp"></div><div id="pend" hidden><p>再生が終わりました</p><button id="btnReplay">もう一度</button><button id="btnClose2">閉じる</button></div></div>
+  <div class="pframe show">
+    <div id="ytp"></div>
+    <div id="poster"><img alt=""></div>
+    <!-- YouTube の画面の中（おすすめ・ロゴ・チャンネル名）を押せなくする板 -->
+    <div id="shield"></div>
+    <div id="ctl">
+      <div class="mid">
+        <button id="cBack" class="cb" aria-label="10秒戻す"><svg viewBox="0 0 24 24" width="30" height="30"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 12a8 8 0 1 0 2.3-5.6M4 4v5h5"/><text x="12" y="15.5" font-size="7" text-anchor="middle" fill="currentColor" stroke="none" font-weight="700">10</text></svg></button>
+        <button id="cPlay" class="cb big" aria-label="再生"><svg viewBox="0 0 24 24" width="40" height="40"><path id="cPlayIcon" fill="currentColor" d="M8 5v14l11-7z"/></svg></button>
+        <button id="cFwd" class="cb" aria-label="10秒送る"><svg viewBox="0 0 24 24" width="30" height="30"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/><text x="12" y="15.5" font-size="7" text-anchor="middle" fill="currentColor" stroke="none" font-weight="700">10</text></svg></button>
+      </div>
+      <div class="bot">
+        <span id="cTime">0:00 / 0:00</span>
+        <input type="range" id="cSeek" min="0" max="100" step="1" value="0" aria-label="再生位置">
+        <button id="cRate" class="cs" aria-label="再生速度">1x</button>
+        <button id="btnFull" class="cs" aria-label="横向きの全画面"><svg viewBox="0 0 24 24" width="22" height="22"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+      </div>
+    </div>
+    <div id="pend" hidden><p>再生が終わりました</p><button id="btnReplay">もう一度</button><button id="btnClose2">閉じる</button></div>
+  </div>
   <div class="pinfo"><h2 id="ptitle"></h2><p id="pch"></p><p id="perr" hidden></p></div>
 </div>
 
@@ -46,6 +66,6 @@
 </div>
 
 <div id="toast" role="status" hidden></div>
-<script src="app.js?v=6"></script>
+<script src="app.js?v=8"></script>
 </body>
 </html>
