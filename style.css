@@ -120,6 +120,11 @@ body.has-mini main{padding-bottom:calc(40vw + 40px)}
 .pinfo{padding:14px 16px;max-width:720px}
 .pinfo h2{font-size:17px;line-height:1.4;margin:0 0 4px}
 .pinfo p{margin:0;color:#aaa;font-size:14px}
+.bgbtn{margin-top:16px;display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:0 18px;border-radius:22px;border:1px solid #444;background:#1a1a1a;color:#fff;font-weight:700;font-size:14px}
+.pinfo .bgnote{margin-top:6px;font-size:12px;color:#888}
+/* おすすめの一番上：続きから */
+.resume{margin-bottom:18px}
+.resume .lbl{font-size:13px;font-weight:700;color:var(--acc);margin:0 2px 6px}
 #perr{margin-top:12px;color:#fff}
 #perr a{color:#ff9b80}
 

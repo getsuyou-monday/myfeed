@@ -216,7 +216,22 @@ function pool(chIds) {
   }
   return p;
 }
-const RECENT = 3000; // おすすめの計算に使う動画の数（新しい順）
+// おすすめの下ごしらえ：全動画の言葉の分解を、画面が固まらないよう少しずつ進める
+const prepping = new Set();
+function prepTaste(chIds, then) {
+  const key = tasteKey(chIds);
+  if (prepping.has(key)) return;
+  prepping.add(key);
+  const list = pool(chIds).filter(v => !v._vec);
+  let i = 0;
+  const step = () => {
+    const end = performance.now() + 12;
+    while (i < list.length && performance.now() < end) vec(list[i++]);
+    if (i < list.length) return setTimeout(step, 0);
+    taste(chIds); prepping.delete(key); then?.();
+  };
+  step();
+}
 
 /* ---------- 見た履歴とおすすめ ---------- */
 const hist = () => ls.get(HIST, []);
@@ -263,12 +278,13 @@ function taste(chIds) {
   const seen = [...new Set([...hist(), ...ytHist()])].map(id => V.get(id)).filter(v => v && chIds.has(v.ch)).slice(0, 20);
   if (seen.length) {
     // 言葉の珍しさ（どの動画にも出てくる言葉は重視しない）。重くならないよう新しい順に一定数だけで数える
-    const all = pool(chIds).slice(0, RECENT), df = new Map();
+    const all = pool(chIds), df = new Map();
     all.forEach(v => vec(v).forEach((_, w) => df.set(w, (df.get(w) || 0) + 1)));
     const N = all.length || 1, idf = w => { const d = df.get(w) || 1; return d > N * 0.5 ? 0 : Math.log(1 + N / d); };
     // 最近見たものほど強く
     const prof = new Map();
-    seen.forEach((v, i) => { const k = Math.pow(0.88, i); vec(v).forEach((x, w) => prof.set(w, (prof.get(w) || 0) + x * k * idf(w))); });
+    // 直近に見た動画を特に重視
+    seen.forEach((v, i) => { const k = Math.pow(0.75, i); vec(v).forEach((x, w) => prof.set(w, (prof.get(w) || 0) + x * k * idf(w))); });
     val = v => {
       let s = 0;
       vec(v).forEach((x, w) => { const p = prof.get(w); if (p) s += p * x * idf(w); });
@@ -290,7 +306,7 @@ function recommend(t, limit = 60) {
 function recommend0(chIds, limit) {
   const sim = taste(chIds); if (!sim) return [];
   const w = watched(), now = Date.now();
-  const scored = pool(chIds).slice(0, RECENT).filter(v => !w.has(v.id) && !v.sched).map(v => {
+  const scored = pool(chIds).filter(v => !w.has(v.id) && !v.sched).map(v => {
     const s = sim(v) * (1 + 0.3 * Math.exp(-(now - new Date(v.at)) / 864e5 / 60));
     return { v, s };
   }).filter(o => o.s > 0.4).sort((a, b) => b.s - a.s);
@@ -333,6 +349,16 @@ function thumb(v) {
 const videoHtml = v => `<button class="v" data-v="${esc(v.id)}">${thumb(v)}<h3>${esc(v.title)}</h3><p>${esc(v.chTitle)} ・ ${esc(when(v))}</p></button>`;
 const rowHtml = v => `<button class="v row-v" data-v="${esc(v.id)}">${thumb(v)}<div><h3>${esc(v.title)}</h3><p>${esc(v.chTitle)}<br>${esc(when(v))}</p></div></button>`;
 
+// このテーマで最後に見た動画のうち、途中で止めたもの（見終わったものは出さない）
+function resumeVideo(chIds) {
+  for (const id of hist()) {
+    const v = V.get(id);
+    if (!v || !chIds.has(v.ch)) continue;
+    return posOf(id) && !v.live ? v : null;
+  }
+  return null;
+}
+
 function feedHtml(t, err) {
   let html = '';
   if (err) html += `<div class="err">${esc(err)}</div>`;
@@ -347,9 +373,12 @@ function feedHtml(t, err) {
       <button role="tab" data-view="recs" aria-selected="${view === 'recs'}">おすすめ</button></div>`;
   let items = latest;
   if (view === 'recs') {
+    // 一番上に「続きから」：このテーマで最後に見た、途中までの動画
+    const rv = resumeVideo(chIds);
+    if (rv) html += `<div class="resume"><p class="lbl">続きから ・ ${fmtDur(posOf(rv.id))}〜</p>${videoHtml(rv)}</div>`;
     // 初回の計算は少し重いので、先に「計算中」を出してから計算する
     if (!tasteReady(chIds)) {
-      setTimeout(() => { taste(chIds); if (mode === 'feed' && S.view === 'recs') render(); }, 30);
+      prepTaste(chIds, () => { if (mode === 'feed' && S.view === 'recs') render(); });
       return html + `<div class="empty"><p>おすすめを計算中…</p></div>`;
     }
     items = recommend(t).map(o => o.v);
@@ -392,7 +421,9 @@ function renderResults() {
     res.push([sc, v]);
   });
   // 視聴履歴に近い動画を上に（言葉の一致を優先しつつ、好みで並べ替え）
-  const sim = taste(chIds);
+  // 下ごしらえが済んでいなければ、まず言葉の一致だけで出して、済んだら並べ直す
+  if (!tasteReady(chIds)) prepTaste(chIds, () => { if (mode === 'search') renderResults(); });
+  const sim = tasteReady(chIds) ? taste(chIds) : null;
   if (sim && res.length > 1) {
     const ss = res.map(r => sim(r[1])), mx = Math.max(...ss) || 1;
     res.forEach((r, i) => { r[0] += 5 * ss[i] / mx; });
@@ -521,8 +552,9 @@ function loadYTApi() {
 }
 // 再生中は5秒ごとに位置を記録
 let posT = null;
+let started = false; // 実際に再生が始まるまでは位置を記録しない（読み込み中に閉じても続きの位置が消えないように）
 function savePos() {
-  if (!player?.getCurrentTime || !currentVid) return;
+  if (!player?.getCurrentTime || !currentVid || !started) return;
   try {
     const v = V.get(currentVid);
     setPos(currentVid, player.getCurrentTime(), v?.dur || player.getDuration?.());
@@ -555,7 +587,7 @@ async function openPlayer(id) {
   if (isMini()) { $('#player').classList.remove('mini'); document.body.classList.remove('has-mini'); }
   else if (!$('#player').hidden && history.state?.player) history.replaceState({ player: 1 }, ''); // 念のため二重に積まない
   savePos();
-  currentVid = id;
+  currentVid = id; started = false;
   addHist(id);
   const start = v.live ? 0 : posOf(id);
   $('#ptitle').textContent = v.title;
@@ -576,11 +608,11 @@ async function openPlayer(id) {
     host: 'https://www.youtube-nocookie.com',
     videoId: id,
     // YouTube 側の操作ボタンは出さない（押すと YouTube に飛ぶ部分があるため）。操作は自前のボタンで
-    playerVars: { autoplay: 1, playsinline: 1, rel: 0, controls: 0, disablekb: 1, fs: 0, modestbranding: 1, iv_load_policy: 3, start },
+    playerVars: { autoplay: 1, playsinline: 1, rel: 0, controls: 0, disablekb: 1, fs: 0, modestbranding: 1, iv_load_policy: 3, cc_load_policy: 0, start },
     events: {
       onStateChange: e => {
         const s = e.data;
-        if (s === 1) { $('#poster').hidden = true; setPlayIcon(true); showCtl(false); }
+        if (s === 1) { started = true; $('#poster').hidden = true; setPlayIcon(true); showCtl(false); captionsOff(); }
         if (s === 5 || s === -1) { $('#poster').hidden = false; setPlayIcon(false); showCtl(true); }
         if (s === 2) { setPlayIcon(false); showCtl(true); }
         if (s === 0) { setPos(currentVid, 0); $('#pend').hidden = false; $('#poster').hidden = false; setPlayIcon(false); exitFull(); }
@@ -593,6 +625,10 @@ async function openPlayer(id) {
       }
     }
   });
+}
+// 字幕は最初オフ（YouTube 側の設定で自動表示されるのを止める）
+function captionsOff() {
+  try { player.unloadModule('captions'); } catch {}
 }
 /* 自前の操作ボタン */
 let tickT = null, hideT = null, rate = 1, seeking = false, lastTap = 0;
@@ -658,9 +694,28 @@ async function enterFull() {
 function exitFull() {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
 }
+// 全画面ボタンは押すたびに 入る／戻る を切り替える
+const ICON_FULL = 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5', ICON_EXIT = 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5';
+function toggleFull() { if (document.fullscreenElement) exitFull(); else enterFull(); showCtl(!isPlaying()); }
 document.addEventListener('fullscreenchange', () => {
-  if (!document.fullscreenElement) { try { screen.orientation.unlock(); } catch {} }
+  const on = !!document.fullscreenElement;
+  $('#btnFull path').setAttribute('d', on ? ICON_EXIT : ICON_FULL);
+  $('#btnFull').setAttribute('aria-label', on ? '全画面をやめる' : '横向きの全画面');
+  if (!on) { try { screen.orientation.unlock(); } catch {} }
 });
+
+// バックグラウンドで聴く：今の位置から Brave で YouTube のページを開く（Brave の設定でバックグラウンド再生できる）
+function openInYouTube() {
+  let t = 0;
+  try { t = Math.floor(player?.getCurrentTime?.() || 0); } catch {}
+  try { player?.pauseVideo(); } catch {}
+  if (currentVid) setPos(currentVid, t, V.get(currentVid)?.dur);
+  const path = 'm.youtube.com/watch?v=' + encodeURIComponent(currentVid) + (t ? '&t=' + t + 's' : '');
+  // Android では YouTube アプリではなく Brave で開くように指定する
+  location.href = /Android/i.test(navigator.userAgent)
+    ? 'intent://' + path + '#Intent;scheme=https;package=com.brave.browser;S.browser_fallback_url=' + encodeURIComponent('https://' + path) + ';end'
+    : 'https://' + path;
+}
 
 function closePlayer(fromPop) {
   if ($('#player').hidden) return;
@@ -857,7 +912,8 @@ $('#btnSettings').addEventListener('click', openSettings);
 $('#btnSClose').addEventListener('click', () => closeSettings());
 $('#btnClose').addEventListener('click', () => closePlayer());
 $('#btnClose2').addEventListener('click', () => closePlayer());
-$('#btnFull').addEventListener('click', enterFull);
+$('#btnFull').addEventListener('click', toggleFull);
+$('#btnBg').addEventListener('click', openInYouTube);
 $('#btnMin').addEventListener('click', () => minimizePlayer());
 $('#btnReplay').addEventListener('click', () => { $('#pend').hidden = true; player?.seekTo(0); player?.playVideo(); });
 $('#sbody').addEventListener('submit', onSettingsSubmit);
@@ -921,7 +977,7 @@ loadVideos().then(async () => {
   render();
   await refresh(false);
   // 手が空いたときに、おすすめ・検索の並び替え用の計算を先に済ませておく
-  const warm = () => { const t = theme(); if (t) taste(new Set(t.channels.map(c => c.id))); };
+  const warm = () => { const t = theme(); if (t) prepTaste(new Set(t.channels.map(c => c.id)), () => { if (mode === 'feed' && S.view === 'recs') render(); }); };
   (window.requestIdleCallback || (f => setTimeout(f, 1500)))(warm, { timeout: 4000 });
   backfill();
 });
