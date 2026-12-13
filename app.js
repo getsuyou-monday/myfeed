@@ -899,7 +899,20 @@ $('#main').addEventListener('touchend', e => {
 }, { passive: true });
 
 document.addEventListener('visibilitychange', () => { if (!document.hidden && mode === 'feed') refresh(false); });
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+// 新しい版が公開されたら自動で切り替える（動画を見ていないときだけ再読み込み）
+if ('serviceWorker' in navigator) {
+  const hadCtl = !!navigator.serviceWorker.controller;
+  let pendingReload = false;
+  const reloadIfIdle = () => {
+    if ($('#player').hidden && $('#settings').hidden) location.reload(); else pendingReload = true;
+  };
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadCtl) reloadIfIdle(); });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+  }).catch(() => {});
+  // 動画やプレーヤーを閉じたあとに、保留していた再読み込みをする
+  document.addEventListener('click', () => { if (pendingReload) setTimeout(() => { if ($('#player').hidden && $('#settings').hidden) location.reload(); }, 300); });
+}
 
 load();
 if (!S.current && S.themes[0]) S.current = S.themes[0].id;
