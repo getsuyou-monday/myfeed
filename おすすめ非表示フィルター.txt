@@ -1,0 +1,33 @@
+! ===== マイフィード用：X・Instagram のおすすめを隠すフィルター =====
+! Android の Firefox + uBlock Origin の「マイフィルター」に、この内容をまるごと貼り付けて「変更を適用」。
+! サイトのデザイン変更で効かなくなることがあります。そのときは直します。
+
+! ---------- X (x.com) ----------
+! 「おすすめ」タブを消す（先に一度「フォロー中」を選んでおくと、そちらが表示されたままになる）
+x.com##[role="tablist"] [role="presentation"]:has([role="tab"]:has-text(/^(おすすめ|For you)$/))
+! 下のメニューの「話題を検索」「Grok」「コミュニティ」など
+x.com##a[href="/explore"]
+x.com##a[href^="/i/grok"]
+x.com##a[href$="/communities"]
+x.com##a[href="/i/premium_sign_up"]
+x.com##a[href="/i/verified-choose"]
+! 横のトレンド・おすすめユーザー欄（大きい画面で表示されるもの）
+x.com##[data-testid="sidebarColumn"]
+! タイムラインやリストに差し込まれる「おすすめユーザー」「おすすめトピック」
+x.com##[data-testid="cellInnerDiv"]:has(h2:has-text(/おすすめユーザー|おすすめのトピック|Who to follow|Topics to follow|Discover more|さらに表示|あなたへのおすすめ/))
+x.com##[data-testid="cellInnerDiv"]:has([data-testid="UserCell"]):has(a[href^="/i/connect_people"])
+x.com##[data-testid="cellInnerDiv"]:has(a[href^="/i/connect_people"])
+! 投稿の詳細画面の下に出る「関連性の高い投稿」系
+x.com##[data-testid="cellInnerDiv"]:has(h2:has-text(/もっと見つける|Discover more/)) ~ [data-testid="cellInnerDiv"]
+! 広告（プロモーション）
+x.com##[data-testid="cellInnerDiv"]:has([data-testid="placementTracking"])
+
+! ---------- Instagram (instagram.com) ----------
+! 下のメニューの「発見（虫めがね）」「リール」
+instagram.com##a[href="/explore/"]
+instagram.com##a[href^="/explore/"]
+instagram.com##a[href="/reels/"]
+! 画面上部や横の「おすすめユーザー」
+instagram.com##a[href="/explore/people/"]
+! フィードに差し込まれる「おすすめの投稿」以降と「広告」
+instagram.com##article:has(span:has-text(/^(おすすめ|Suggested for you|広告|Sponsored)$/))

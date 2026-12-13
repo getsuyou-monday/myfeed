@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>マイフィード</title>
+<meta name="description" content="テーマ別に、自分が登録したものだけを見るフィード">
+<meta name="theme-color" content="#111111">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="top">
+  <h1>マイフィード</h1>
+  <button id="btnRefresh" class="icon" aria-label="更新">
+    <svg viewBox="0 0 24 24" width="22" height="22"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg>
+  </button>
+  <button id="btnSettings" class="icon" aria-label="設定">
+    <svg viewBox="0 0 24 24" width="22" height="22"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="10" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+  </button>
+</header>
+<nav id="tabs" role="tablist" aria-label="テーマ"></nav>
+<main id="main"></main>
+
+<div id="player" hidden>
+  <div class="pbar">
+    <button id="btnClose" class="icon" aria-label="閉じる">
+      <svg viewBox="0 0 24 24" width="24" height="24"><path stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+  <div class="pframe"><div id="ytp"></div><div id="pend" hidden><p>再生が終わりました</p><button id="btnReplay">もう一度</button><button id="btnClose2">閉じる</button></div></div>
+  <div class="pinfo"><h2 id="ptitle"></h2><p id="pch"></p><p id="perr" hidden></p></div>
+</div>
+
+<div id="settings" hidden>
+  <div class="sbar"><h2>設定</h2><button id="btnSClose" class="done">完了</button></div>
+  <div class="sbody" id="sbody"></div>
+</div>
+
+<div id="toast" role="status" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
