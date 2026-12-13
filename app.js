@@ -710,11 +710,10 @@ function openInYouTube() {
   try { t = Math.floor(player?.getCurrentTime?.() || 0); } catch {}
   try { player?.pauseVideo(); } catch {}
   if (currentVid) setPos(currentVid, t, V.get(currentVid)?.dur);
-  const path = 'm.youtube.com/watch?v=' + encodeURIComponent(currentVid) + (t ? '&t=' + t + 's' : '');
-  // Android では YouTube アプリではなく Brave で開くように指定する
-  location.href = /Android/i.test(navigator.userAgent)
-    ? 'intent://' + path + '#Intent;scheme=https;package=com.brave.browser;S.browser_fallback_url=' + encodeURIComponent('https://' + path) + ';end'
-    : 'https://' + path;
+  const url = 'https://m.youtube.com/watch?v=' + encodeURIComponent(currentVid) + (t ? '&t=' + t + 's' : '');
+  // 新しいタブで開く（マイチューブは閉じずに残る）
+  const w = window.open(url, '_blank');
+  if (w) { try { w.opener = null; } catch {} } else location.href = url;
 }
 
 function closePlayer(fromPop) {
