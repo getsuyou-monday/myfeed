@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>マイフィード</title>
-<meta name="description" content="テーマ別に、自分が登録したものだけを見るフィード">
+<title>マイチューブ</title>
+<meta name="description" content="登録したYouTubeチャンネルだけを、テーマ別に見るアプリ">
 <meta name="theme-color" content="#111111">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
@@ -13,7 +13,10 @@
 </head>
 <body>
 <header id="top">
-  <h1>マイフィード</h1>
+  <h1>マイチューブ</h1>
+  <button id="btnSearch" class="icon" aria-label="検索" aria-pressed="false">
+    <svg viewBox="0 0 24 24" width="22" height="22"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M16 16l4.5 4.5"/></svg>
+  </button>
   <button id="btnRefresh" class="icon" aria-label="更新">
     <svg viewBox="0 0 24 24" width="22" height="22"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg>
   </button>

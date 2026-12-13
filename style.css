@@ -36,6 +36,28 @@ main{max-width:720px;margin:0 auto;padding:12px 12px 40px;min-height:70vh}
 .v p{margin:0 2px;font-size:13px;color:var(--sub)}
 @media(min-width:620px){.feed{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
+.icon[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+
+/* おすすめ */
+.recs{margin:0 -12px 8px}
+.recs h2,h2.sub{font-size:17px;line-height:1.2;margin:4px 0 10px}
+.recs h2{padding:0 12px}
+.rscroll{display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x mandatory;padding:0 12px 6px;scrollbar-width:none}
+.rscroll::-webkit-scrollbar{display:none}
+.rec{flex:none;width:68%;max-width:300px;scroll-snap-align:start}
+.rec h3{font-size:14px}
+
+/* 検索 */
+.sbox input{width:100%;min-height:48px;font-size:16px;padding:8px 16px;border-radius:24px;border:1px solid var(--line);background:var(--card)}
+.scope{display:flex;gap:8px;margin:10px 0 4px}
+.scope button{min-height:38px;padding:0 14px;border-radius:19px;border:1px solid var(--line);background:none;font-size:14px;font-weight:600}
+.scope button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+#sres .note{font-size:13px;color:var(--sub);margin:10px 2px}
+.list{display:grid;gap:12px}
+.row-v{display:grid;grid-template-columns:42% minmax(0,1fr);gap:10px;align-items:start}
+.row-v h3{margin-top:0;font-size:14px}
+.row-v p{line-height:1.4}
+
 .empty{padding:28px 8px;text-align:center;color:var(--sub)}
 .empty h2{color:var(--ink);font-size:24px;line-height:1.2;margin:0 0 8px}
 .btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 18px;border-radius:22px;border:0;background:var(--acc);color:#fff;font-weight:700;text-decoration:none}

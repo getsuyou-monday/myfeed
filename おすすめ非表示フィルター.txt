@@ -1,10 +1,13 @@
 ! ===== マイフィード用：X・Instagram のおすすめを隠すフィルター =====
-! Android の Firefox + uBlock Origin の「マイフィルター」に、この内容をまるごと貼り付けて「変更を適用」。
+! Brave の「カスタムフィルターを作成」に、この内容をまるごと貼り付けて保存。
 ! サイトのデザイン変更で効かなくなることがあります。そのときは直します。
 
 ! ---------- X (x.com) ----------
 ! 「おすすめ」タブを消す（先に一度「フォロー中」を選んでおくと、そちらが表示されたままになる）
-x.com##[role="tablist"] [role="presentation"]:has([role="tab"]:has-text(/^(おすすめ|For you)$/))
+! ホームのタブの1番目を位置で消す（検索の「話題」タブも消える）
+x.com##[data-testid="TopNavBar"] nav:not([aria-label]) [role="tablist"] > [role="presentation"]:first-child
+x.com##[aria-label="Home timeline"] [role="tablist"] > [role="presentation"]:first-child
+x.com##[aria-label="ホームタイムライン"] [role="tablist"] > [role="presentation"]:first-child
 ! 下のメニューの「話題を検索」「Grok」「コミュニティ」など
 x.com##a[href="/explore"]
 x.com##a[href^="/i/grok"]

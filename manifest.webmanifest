@@ -1,7 +1,7 @@
 {
-  "name": "マイフィード",
-  "short_name": "マイフィード",
-  "description": "テーマ別に、自分が登録したものだけを見るフィード",
+  "name": "マイチューブ",
+  "short_name": "マイチューブ",
+  "description": "登録したYouTubeチャンネルだけを、テーマ別に見るアプリ",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

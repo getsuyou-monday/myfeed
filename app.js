@@ -1,31 +1,78 @@
 {
 'use strict';
 const API = 'https://www.googleapis.com/youtube/v3/';
-const KEY = 'myfeed.v1';
-const CACHE_TTL = 15 * 60 * 1000;
+const KEY = 'myfeed.v1';          // 設定（テーマ・チャンネル）
+const LAST = 'myfeed.last';       // テーマごとの最終更新時刻
+const HIST = 'myfeed.hist';       // 見た動画の履歴
+const TTL = 15 * 60 * 1000;
+const FULL_PAGES = 10;            // 検索用に1チャンネルあたり最大 50×10 本を保存
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const uid = () => Math.random().toString(36).slice(2, 10);
+const ls = {
+  get(k, d) { try { const v = JSON.parse(localStorage.getItem(k)); return v ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  del(k) { try { localStorage.removeItem(k); } catch {} }
+};
 
-/* ---------- state ---------- */
-const defaults = () => ({ apiKey: '', hideShorts: true, current: null, themes: [] });
+/* ---------- 設定 ---------- */
+const defaults = () => ({ apiKey: '', hideShorts: true, recs: true, current: null, themes: [] });
 let S;
 function load() {
-  try { S = Object.assign(defaults(), JSON.parse(localStorage.getItem(KEY)) || {}); }
-  catch { S = defaults(); }
-  S.themes.forEach(t => { t.channels ||= []; t.xLinks ||= []; t.igLinks ||= []; });
+  S = Object.assign(defaults(), ls.get(KEY, {}));
+  S.themes.forEach(t => { t.channels ||= []; });
+  // 旧バージョンのキャッシュを掃除
+  try { Object.keys(localStorage).filter(k => k.startsWith('myfeed.cache.')).forEach(k => localStorage.removeItem(k)); } catch {}
 }
-function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {} }
-const cacheKey = id => 'myfeed.cache.' + id;
-function getCache(id) { try { return JSON.parse(localStorage.getItem(cacheKey(id))); } catch { return null; } }
-function setCache(id, v) { try { localStorage.setItem(cacheKey(id), JSON.stringify(v)); } catch {} }
-function dropCache(id) { try { localStorage.removeItem(cacheKey(id)); } catch {} }
+const save = () => ls.set(KEY, S);
 const theme = () => S.themes.find(t => t.id === S.current) || S.themes[0];
+const allChannels = () => { const m = new Map(); S.themes.forEach(t => t.channels.forEach(c => m.set(c.id, c))); return [...m.values()]; };
 
 let toastT;
 function toast(msg) {
   const el = $('#toast'); el.textContent = msg; el.hidden = false;
   clearTimeout(toastT); toastT = setTimeout(() => el.hidden = true, 2600);
+}
+
+/* ---------- 動画の保存（IndexedDB。使えなければメモリだけ） ---------- */
+const V = new Map();
+let dbp;
+function db() {
+  return dbp ||= new Promise(res => {
+    try {
+      const r = indexedDB.open('myfeed', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('videos', { keyPath: 'id' });
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => res(null);
+    } catch { res(null); }
+  });
+}
+async function loadVideos() {
+  const d = await db(); if (!d) return;
+  await new Promise(res => {
+    const q = d.transaction('videos').objectStore('videos').getAll();
+    q.onsuccess = () => { q.result.forEach(v => V.set(v.id, v)); res(); };
+    q.onerror = res;
+  });
+}
+async function putVideos(list) {
+  list.forEach(v => V.set(v.id, v));
+  const d = await db(); if (!d || !list.length) return;
+  await new Promise(res => {
+    const tx = d.transaction('videos', 'readwrite'), st = tx.objectStore('videos');
+    list.forEach(v => st.put(v));
+    tx.oncomplete = tx.onerror = res;
+  });
+}
+async function deleteChannelVideos(chId) {
+  const ids = [...V.values()].filter(v => v.ch === chId).map(v => v.id);
+  ids.forEach(id => V.delete(id));
+  const d = await db(); if (!d || !ids.length) return;
+  await new Promise(res => {
+    const tx = d.transaction('videos', 'readwrite'), st = tx.objectStore('videos');
+    ids.forEach(id => st.delete(id));
+    tx.oncomplete = tx.onerror = res;
+  });
 }
 
 /* ---------- YouTube API ---------- */
@@ -35,9 +82,13 @@ async function yt(path, params) {
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
     const reason = j?.error?.errors?.[0]?.reason || '';
-    if (reason === 'quotaExceeded') throw new Error('今日のYouTube APIの利用上限に達しました。明日になると戻ります。');
-    if (r.status === 400 || r.status === 403) throw new Error('APIキーが正しくないか、使えない設定になっています。設定を確認してね。(' + (reason || r.status) + ')');
-    throw new Error('YouTubeから取得できませんでした (' + r.status + ')');
+    const e = new Error(
+      reason === 'quotaExceeded' ? '今日のYouTube APIの利用上限に達しました。明日になると戻ります。'
+      : reason === 'playlistNotFound' ? 'チャンネルの動画一覧が見つかりませんでした'
+      : (r.status === 400 || r.status === 403) ? 'APIキーが正しくないか、使えない設定になっています。設定を確認してね。(' + (reason || r.status) + ')'
+      : 'YouTubeから取得できませんでした (' + r.status + ')');
+    e.reason = reason;
+    throw e;
   }
   return j;
 }
@@ -46,24 +97,17 @@ async function resolveChannel(input) {
   input = input.trim();
   let m, params = { part: 'snippet,contentDetails' };
   if ((m = input.match(/(UC[\w-]{22})/))) params.id = m[1];
-  else if ((m = input.match(/@([\w.\-·　-鿿가-힯]+)/))) params.forHandle = '@' + m[1];
+  else if ((m = input.match(/@([^\s/?#]+)/))) params.forHandle = '@' + decodeURIComponent(m[1]);
   else if (/^[\w.\-]+$/.test(input)) params.forHandle = '@' + input;
   else throw new Error('チャンネルのURLか「@ハンドル名」を入れてね');
-  const j = await yt('channels', params);
-  const c = j.items?.[0];
+  const c = (await yt('channels', params)).items?.[0];
   if (!c) throw new Error('チャンネルが見つかりませんでした');
-  return {
-    id: c.id,
-    title: c.snippet.title,
-    thumb: c.snippet.thumbnails?.default?.url || '',
-    uploads: c.contentDetails.relatedPlaylists.uploads
-  };
+  return { id: c.id, title: c.snippet.title, thumb: c.snippet.thumbnails?.default?.url || '', uploads: c.contentDetails.relatedPlaylists.uploads };
 }
 
 const isoDur = s => {
   const m = String(s || '').match(/P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
-  if (!m) return 0;
-  return (+m[1] || 0) * 86400 + (+m[2] || 0) * 3600 + (+m[3] || 0) * 60 + (+m[4] || 0);
+  return m ? (+m[1] || 0) * 86400 + (+m[2] || 0) * 3600 + (+m[3] || 0) * 60 + (+m[4] || 0) : 0;
 };
 const fmtDur = n => {
   const h = Math.floor(n / 3600), m = Math.floor(n % 3600 / 60), s = n % 60;
@@ -78,28 +122,21 @@ function ago(iso) {
   return Math.floor(d / 86400 / 365) + '年前';
 }
 
-async function fetchTheme(t) {
-  const lists = await Promise.allSettled(t.channels.map(c =>
-    yt('playlistItems', { part: 'snippet', playlistId: c.uploads, maxResults: 15 })));
-  const failed = lists.filter(r => r.status === 'rejected');
-  if (failed.length && failed.length === lists.length) throw failed[0].reason;
-  const ids = [];
-  lists.forEach(r => r.status === 'fulfilled' && r.value.items?.forEach(i => {
-    const id = i.snippet?.resourceId?.videoId;
-    if (id && !ids.includes(id)) ids.push(id);
-  }));
-  const vids = [];
+// 動画IDの一覧から詳細を取得して保存
+async function fetchDetails(ids) {
+  const out = [];
   for (let i = 0; i < ids.length; i += 50) {
     const j = await yt('videos', { part: 'snippet,contentDetails,status,liveStreamingDetails', id: ids.slice(i, i + 50).join(',') });
     j.items?.forEach(v => {
       if (v.status?.privacyStatus === 'private') return;
       const live = v.snippet.liveBroadcastContent;
-      vids.push({
-        id: v.id,
+      out.push({
+        id: v.id, ch: v.snippet.channelId, chTitle: v.snippet.channelTitle,
         title: v.snippet.title,
-        ch: v.snippet.channelTitle,
+        desc: (v.snippet.description || '').slice(0, 1500),
+        tags: (v.snippet.tags || []).slice(0, 30),
         at: v.liveStreamingDetails?.actualStartTime || v.snippet.publishedAt,
-        sched: live === 'upcoming' ? v.liveStreamingDetails?.scheduledStartTime : null,
+        sched: live === 'upcoming' ? v.liveStreamingDetails?.scheduledStartTime || null : null,
         live: live === 'live',
         dur: isoDur(v.contentDetails?.duration),
         thumb: v.snippet.thumbnails?.medium?.url || v.snippet.thumbnails?.default?.url || '',
@@ -107,113 +144,257 @@ async function fetchTheme(t) {
       });
     });
   }
-  vids.sort((a, b) => new Date(b.at) - new Date(a.at));
-  return { at: Date.now(), items: vids, partial: failed.length };
+  await putVideos(out);
+  return out;
 }
 
-/* ---------- render: tabs & feed ---------- */
-let loading = false, shown = 20;
+// 1チャンネル分を更新。full=true なら過去の動画もさかのぼって保存（検索用）
+async function updateChannel(c, full) {
+  const known = id => V.has(id);
+  const ids = [];
+  let token = '', pages = full ? FULL_PAGES : 1;
+  for (let p = 0; p < pages; p++) {
+    const j = await yt('playlistItems', { part: 'contentDetails', playlistId: c.uploads, maxResults: full ? 50 : 20, ...(token ? { pageToken: token } : {}) });
+    const page = (j.items || []).map(i => i.contentDetails?.videoId).filter(Boolean);
+    page.forEach(id => {
+      const v = V.get(id);
+      if (!v || v.live || v.sched) ids.push(id); // 新しい動画と、ライブ状態が変わりうる動画
+    });
+    token = j.nextPageToken;
+    if (!token) break;
+    if (!full && page.every(known)) break;
+  }
+  if (ids.length) await fetchDetails([...new Set(ids)]);
+  if (full) { c.full = true; save(); }
+}
+
+/* ---------- 検索・おすすめ用の文字処理 ---------- */
+const norm = s => String(s || '').normalize('NFKC').toLowerCase().replace(/[ァ-ヶ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60));
+const STOP = new Set(['http','https','www','com','youtube','youtu','channel','チャンネル','チャンネル登録','登録','動画','公式','instagram','twitter','tiktok','shorts','short','line','概要欄','お願い','おねがい','よろしく','します','しました','こと','もの','ため','これ','それ','あれ','この','その','あの','です','ます','した','する','して','いる','ある','なる','今回','今日','みなさん','皆さん','さん','ちゃん','くん','the','and','for','you','with','from','this','that','are','sns','official','music','video','mv','vlog','part','ep'].map(norm));
+const seg = (() => { try { return new Intl.Segmenter('ja', { granularity: 'word' }); } catch { return null; } })();
+function words(text) {
+  const t = norm(text), out = [];
+  if (seg) { for (const s of seg.segment(t)) if (s.isWordLike) out.push(s.segment); }
+  else out.push(...t.split(/[^\p{L}\p{N}]+/u));
+  return out.filter(w => w.length >= 2 && !/^\d+$/.test(w) && !STOP.has(w) && !/^[a-z0-9]{12,}$/.test(w));
+}
+// 動画ごとの特徴（タグ×3、タイトル×2、説明文の冒頭×0.5）
+function vec(v) {
+  if (v._vec) return v._vec;
+  const m = new Map(), add = (w, x) => m.set(w, Math.min(4, (m.get(w) || 0) + x));
+  v.tags.forEach(t => { const n = norm(t); if (n.length >= 2 && !STOP.has(n)) add(n, 3); words(t).forEach(w => add(w, 1)); });
+  words(v.title).forEach(w => add(w, 2));
+  words(v.desc.split(/https?:\/\//)[0].slice(0, 300)).forEach(w => add(w, 0.5));
+  return v._vec = m;
+}
+const searchText = v => v._s ||= norm([v.title, v.tags.join(' '), v.chTitle, v.desc].join('\n'));
+
+const isShort = v => !v.live && !v.sched && v.dur > 0 && v.dur <= 180;
+const pool = (chIds) => [...V.values()].filter(v => chIds.has(v.ch) && !(S.hideShorts && isShort(v)));
+
+/* ---------- 見た履歴とおすすめ ---------- */
+const hist = () => ls.get(HIST, []);
+function addHist(id) { ls.set(HIST, [id, ...hist().filter(x => x !== id)].slice(0, 60)); }
+
+function recommend(t) {
+  if (!S.recs) return [];
+  const chIds = new Set(t.channels.map(c => c.id));
+  const watchedAll = new Set(hist());
+  const seen = hist().map(id => V.get(id)).filter(v => v && chIds.has(v.ch)).slice(0, 12);
+  if (!seen.length) return [];
+  const cands = pool(chIds).filter(v => !watchedAll.has(v.id) && !v.sched);
+  if (cands.length < 5) return [];
+  // 言葉の珍しさ（どの動画にも出てくる言葉は重視しない）
+  const df = new Map();
+  const all = cands.concat(seen);
+  all.forEach(v => vec(v).forEach((_, w) => df.set(w, (df.get(w) || 0) + 1)));
+  const N = all.length, idf = w => { const d = df.get(w) || 1; return d > N * 0.5 ? 0 : Math.log(1 + N / d); };
+  // 最近見たものほど強く
+  const prof = new Map();
+  seen.forEach((v, i) => { const k = Math.pow(0.8, i); vec(v).forEach((x, w) => prof.set(w, (prof.get(w) || 0) + x * k * idf(w))); });
+  const now = Date.now();
+  const scored = cands.map(v => {
+    let s = 0; const hit = [];
+    vec(v).forEach((x, w) => { const p = prof.get(w); if (p) { const g = p * x * idf(w); s += g; hit.push([w, g]); } });
+    s /= Math.sqrt(vec(v).size + 6);
+    s *= 1 + 0.3 * Math.exp(-(now - new Date(v.at)) / 864e5 / 60);
+    return { v, s, hit };
+  }).filter(o => o.s > 0.4).sort((a, b) => b.s - a.s);
+  const per = new Map(), out = [];
+  for (const o of scored) {
+    const n = per.get(o.v.ch) || 0; if (n >= 3) continue;
+    per.set(o.v.ch, n + 1); out.push(o);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+/* ---------- 画面 ---------- */
+let loading = false, shown = 20, mode = 'feed', scope = 'theme', query = '', qShown = 30;
+const progress = { on: false, done: 0, total: 0 };
+
 function renderTabs() {
   const tabs = $('#tabs');
-  tabs.hidden = !S.themes.length;
+  tabs.hidden = !S.themes.length || mode === 'search' && scope === 'all';
   tabs.innerHTML = S.themes.map(t =>
     `<button role="tab" data-id="${esc(t.id)}" aria-selected="${t.id === theme()?.id}">${esc(t.name || '無題')}</button>`).join('');
   tabs.querySelector('[aria-selected=true]')?.scrollIntoView({ inline: 'center', block: 'nearest' });
 }
 
-function linksHtml(t) {
-  const x = t.xLinks.map(l => `<a href="${esc(l.url)}" target="_blank" rel="noopener"><span class="dot"></span>X: ${esc(l.name)}</a>`);
-  const ig = t.igLinks.map(l => `<a class="ig" href="${esc(l.url)}" target="_blank" rel="noopener"><span class="dot"></span>${esc(l.name)}</a>`);
-  const all = x.concat(ig);
-  return all.length ? `<div class="links">${all.join('')}</div>` : '';
-}
-
-function videoHtml(v) {
-  const badge = v.live ? '<span class="dur live">ライブ中</span>'
+function badge(v) {
+  return v.live ? '<span class="dur live">ライブ中</span>'
     : v.sched ? '<span class="dur live">予定</span>'
     : v.dur ? `<span class="dur">${fmtDur(v.dur)}</span>` : '';
-  const when = v.sched ? new Date(v.sched).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' 開始予定' : ago(v.at);
-  return `<button class="v" data-v="${esc(v.id)}">
-    <div class="th">${v.thumb ? `<img loading="lazy" src="${esc(v.thumb)}" alt="">` : ''}${badge}</div>
-    <h3>${esc(v.title)}</h3><p>${esc(v.ch)} ・ ${esc(when)}</p></button>`;
+}
+function when(v) {
+  return v.sched ? new Date(v.sched).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' 開始予定' : ago(v.at);
+}
+const thumb = v => `<div class="th">${v.thumb ? `<img loading="lazy" src="${esc(v.thumb)}" alt="">` : ''}${badge(v)}</div>`;
+const videoHtml = v => `<button class="v" data-v="${esc(v.id)}">${thumb(v)}<h3>${esc(v.title)}</h3><p>${esc(v.chTitle)} ・ ${esc(when(v))}</p></button>`;
+const rowHtml = v => `<button class="v row-v" data-v="${esc(v.id)}">${thumb(v)}<div><h3>${esc(v.title)}</h3><p>${esc(v.chTitle)}<br>${esc(when(v))}</p></div></button>`;
+const recHtml = o => `<button class="v rec" data-v="${esc(o.v.id)}">${thumb(o.v)}<h3>${esc(o.v.title)}</h3><p>${esc(o.v.chTitle)}</p></button>`;
+
+function feedHtml(t, err) {
+  let html = '';
+  if (err) html += `<div class="err">${esc(err)}</div>`;
+  if (!t.channels.length) return html + `<div class="empty"><p>このテーマにはまだチャンネルが登録されていません。</p><button class="btn ghost" data-act="settings">チャンネルを追加</button></div>`;
+  if (!S.apiKey) return html + `<div class="empty"><p>新着を表示するには、設定でAPIキーを入れてね。</p><button class="btn ghost" data-act="settings">設定を開く</button></div>`;
+  const chIds = new Set(t.channels.map(c => c.id));
+  const items = pool(chIds).sort((a, b) => new Date(b.at) - new Date(a.at));
+  if (!items.length) return html + `<div class="empty"><p>${loading ? '読み込み中…' : '更新ボタンで読み込みます'}</p></div>`;
+  const recs = recommend(t);
+  if (recs.length) html += `<section class="recs"><h2>最近見た動画に近い</h2><div class="rscroll">${recs.map(recHtml).join('')}</div></section><h2 class="sub">新着</h2>`;
+  html += `<div class="feed">${items.slice(0, shown).map(videoHtml).join('')}</div>`;
+  if (items.length > shown) html += `<button class="btn ghost more" data-act="more">もっと見る</button>`;
+  return html;
 }
 
-function visible(items) {
-  return items.filter(v => !(S.hideShorts && !v.live && !v.sched && v.dur > 0 && v.dur <= 180));
+function searchShell() {
+  return `<form class="sbox" id="sform" role="search">
+      <input type="search" id="q" placeholder="登録チャンネルの動画を検索" value="${esc(query)}" autocomplete="off" enterkeyhint="search">
+    </form>
+    <div class="scope" role="group" aria-label="検索の範囲">
+      <button data-scope="theme" aria-pressed="${scope === 'theme'}">このテーマ</button>
+      <button data-scope="all" aria-pressed="${scope === 'all'}">すべてのチャンネル</button>
+    </div>
+    <div id="sres"></div>`;
+}
+function renderResults() {
+  const box = $('#sres'); if (!box) return;
+  const t = theme();
+  const chIds = new Set(scope === 'all' ? allChannels().map(c => c.id) : (t?.channels || []).map(c => c.id));
+  const ps = progress.on ? `<p class="note">検索用に過去の動画を保存中…（${progress.done}/${progress.total}チャンネル）</p>` : '';
+  const terms = norm(query).split(/\s+/).filter(Boolean);
+  if (!terms.length) {
+    const n = pool(chIds).length;
+    box.innerHTML = ps + `<p class="note">${n}本の動画から探せます。タイトル・タグ・説明文が対象です。</p>`;
+    return;
+  }
+  const res = [];
+  pool(chIds).forEach(v => {
+    const s = searchText(v);
+    if (!terms.every(w => s.includes(w))) return;
+    const ti = norm(v.title), tg = norm(v.tags.join(' '));
+    let sc = 0; terms.forEach(w => { sc += 1 + (ti.includes(w) ? 4 : 0) + (tg.includes(w) ? 2 : 0); });
+    res.push([sc, v]);
+  });
+  res.sort((a, b) => b[0] - a[0] || new Date(b[1].at) - new Date(a[1].at));
+  box.innerHTML = ps + `<p class="note">${res.length}件</p>` +
+    (res.length ? `<div class="list">${res.slice(0, qShown).map(r => rowHtml(r[1])).join('')}</div>` : '') +
+    (res.length > qShown ? `<button class="btn ghost more" data-act="qmore">もっと見る</button>` : '');
 }
 
+let lastErr = '';
 function render(err) {
+  if (err !== undefined) lastErr = err;
   renderTabs();
   const main = $('#main');
+  $('#btnSearch').setAttribute('aria-pressed', mode === 'search');
   if (!S.themes.length) {
-    main.innerHTML = `<div class="empty"><h2>自分だけのフィードを作ろう</h2>
-      <p>テーマ（タブ）を作って、YouTubeチャンネルやXのリスト、インスタのアカウントを登録すると、ここにはそれだけが並びます。おすすめは出てきません。</p>
+    main.innerHTML = `<div class="empty"><h2>自分だけのYouTubeを作ろう</h2>
+      <p>テーマ（タブ）を作ってチャンネルを登録すると、ここにはそれだけが並びます。知らないチャンネルのおすすめは出てきません。</p>
       <button class="btn" data-act="settings">はじめる</button></div>`;
     return;
   }
-  const t = theme();
-  let html = linksHtml(t);
-  if (err) html += `<div class="err">${esc(err)}</div>`;
-  if (!t.channels.length) {
-    html += `<div class="empty"><p>このテーマにはまだYouTubeチャンネルが登録されていません。</p>
-      <button class="btn ghost" data-act="settings">チャンネルを追加</button></div>`;
-  } else if (!S.apiKey) {
-    html += `<div class="empty"><p>YouTubeの新着を表示するには、設定でAPIキーを入れてね。</p>
-      <button class="btn ghost" data-act="settings">設定を開く</button></div>`;
-  } else {
-    const c = getCache(t.id);
-    if (!c) html += `<div class="empty"><p>${loading ? '読み込み中…' : '更新ボタンで読み込みます'}</p></div>`;
-    else {
-      const items = visible(c.items);
-      if (c.partial) html += `<div class="err">一部のチャンネルが読み込めませんでした。</div>`;
-      html += items.length
-        ? `<div class="feed">${items.slice(0, shown).map(videoHtml).join('')}</div>` +
-          (items.length > shown ? `<button class="btn ghost more" data-act="more">もっと見る</button>` : '')
-        : `<div class="empty"><p>新着動画はありません。</p></div>`;
-    }
+  if (mode === 'search') {
+    if (!$('#sform')) main.innerHTML = searchShell();
+    else main.querySelectorAll('[data-scope]').forEach(b => b.setAttribute('aria-pressed', b.dataset.scope === scope));
+    renderResults();
+    return;
   }
-  main.innerHTML = html;
+  main.innerHTML = feedHtml(theme(), lastErr);
 }
 
 async function refresh(force) {
   const t = theme();
   if (!t || !t.channels.length || !S.apiKey || loading) return render();
-  const c = getCache(t.id);
-  if (!force && c && Date.now() - c.at < CACHE_TTL) return render();
-  loading = true; $('#btnRefresh').classList.add('spin'); render();
-  let err;
-  try { setCache(t.id, await fetchTheme(t)); }
-  catch (e) { err = e.message; }
+  const last = ls.get(LAST, {});
+  if (!force && last[t.id] && Date.now() - last[t.id] < TTL) return render();
+  loading = true; $('#btnRefresh').classList.add('spin'); render('');
+  let err = '';
+  const r = await Promise.allSettled(t.channels.map(c => updateChannel(c, false)));
+  const bad = r.filter(x => x.status === 'rejected');
+  if (bad.length) err = bad.length === r.length ? bad[0].reason.message : '一部のチャンネルが読み込めませんでした。';
+  else { last[t.id] = Date.now(); ls.set(LAST, last); }
   loading = false; $('#btnRefresh').classList.remove('spin');
   render(err);
+  backfill();
+}
+
+// 検索用に、まだ過去分を保存していないチャンネルを順番に取得
+async function backfill() {
+  if (progress.on || !S.apiKey) return;
+  const todo = allChannels().filter(c => !c.full);
+  if (!todo.length) return;
+  Object.assign(progress, { on: true, done: 0, total: todo.length });
+  renderResults();
+  for (const c of todo) {
+    try { await updateChannel(c, true); }
+    catch (e) { if (e.reason === 'quotaExceeded' || e.reason === 'keyInvalid') break; }
+    progress.done++; renderResults();
+  }
+  progress.on = false;
+  render();
 }
 
 function selectTheme(id) {
   if (S.current === id) return;
-  S.current = id; shown = 20; save();
-  window.scrollTo(0, 0); refresh(false);
+  S.current = id; shown = 20; lastErr = ''; save();
+  window.scrollTo(0, 0);
+  if (mode === 'search') render(); else refresh(false);
 }
 
-/* ---------- player ---------- */
+/* ---------- 検索モード ---------- */
+function openSearch() {
+  if (mode === 'search') return closeSearch();
+  mode = 'search'; qShown = 30;
+  history.pushState({ search: 1 }, '');
+  render();
+  $('#q')?.focus();
+}
+function closeSearch(fromPop) {
+  if (mode !== 'search') return;
+  mode = 'feed';
+  if (!fromPop && history.state?.search) history.back();
+  render();
+}
+
+/* ---------- プレーヤー ---------- */
 let ytReady, player, currentVid;
 function loadYTApi() {
-  if (ytReady) return ytReady;
-  ytReady = new Promise(res => {
+  return ytReady ||= new Promise(res => {
     window.onYouTubeIframeAPIReady = res;
     const s = document.createElement('script');
     s.src = 'https://www.youtube.com/iframe_api';
     document.head.appendChild(s);
   });
-  return ytReady;
-}
-function findVideo(id) {
-  for (const t of S.themes) { const v = getCache(t.id)?.items.find(x => x.id === id); if (v) return v; }
 }
 async function openPlayer(id) {
-  const v = findVideo(id); if (!v) return;
+  const v = V.get(id); if (!v) return;
   currentVid = id;
+  addHist(id);
   $('#ptitle').textContent = v.title;
-  $('#pch').textContent = v.ch;
+  $('#pch').textContent = v.chTitle + ' ・ ' + when(v);
   $('#pend').hidden = true; $('#perr').hidden = true;
   $('#player').hidden = false;
   document.body.style.overflow = 'hidden';
@@ -226,7 +407,7 @@ async function openPlayer(id) {
     playerVars: { autoplay: 1, playsinline: 1, rel: 0, modestbranding: 1, iv_load_policy: 3 },
     events: {
       onStateChange: e => { if (e.data === 0) $('#pend').hidden = false; },
-      onError: e => {
+      onError: () => {
         const el = $('#perr');
         el.innerHTML = 'この動画はアプリ内で再生できない設定になっています。<br><a href="https://www.youtube.com/watch?v=' + encodeURIComponent(currentVid) + '" target="_blank" rel="noopener">YouTubeで開く</a>（おすすめが表示される点に注意）';
         el.hidden = false;
@@ -240,9 +421,10 @@ function closePlayer(fromPop) {
   $('#player').hidden = true;
   document.body.style.overflow = '';
   if (!fromPop && history.state?.player) history.back();
+  if (mode === 'feed') render(); // おすすめを更新
 }
 
-/* ---------- settings ---------- */
+/* ---------- 設定 ---------- */
 function openSettings() {
   renderSettings();
   $('#settings').hidden = false;
@@ -259,79 +441,67 @@ function closeSettings(fromPop) {
 }
 
 function themeHtml(t, i) {
+  const id = esc(t.id);
   const ch = t.channels.map(c => `<div class="item"><img src="${esc(c.thumb)}" alt=""><span>${esc(c.title)}</span>
-    <button class="x" data-act="delch" data-t="${esc(t.id)}" data-id="${esc(c.id)}" aria-label="${esc(c.title)}を削除">×</button></div>`).join('');
-  const lk = (arr, kind) => arr.map((l, j) => `<div class="item"><span>${esc(l.name)} <small style="color:var(--sub)">${esc(l.url.replace(/^https?:\/\/(www\.)?/, ''))}</small></span>
-    <button class="x" data-act="dellink" data-kind="${kind}" data-t="${esc(t.id)}" data-i="${j}" aria-label="削除">×</button></div>`).join('');
-  return `<div class="theme" data-t="${esc(t.id)}">
+    <button class="x" data-act="delch" data-t="${id}" data-id="${esc(c.id)}" aria-label="${esc(c.title)}を削除">×</button></div>`).join('');
+  return `<div class="theme">
     <div class="head">
-      <input type="text" value="${esc(t.name)}" data-act="rename" data-t="${esc(t.id)}" aria-label="テーマ名">
-      <button class="mini" data-act="up" data-t="${esc(t.id)}" aria-label="左へ" ${i === 0 ? 'disabled' : ''}>←</button>
-      <button class="mini" data-act="down" data-t="${esc(t.id)}" aria-label="右へ" ${i === S.themes.length - 1 ? 'disabled' : ''}>→</button>
-      <button class="x" data-act="deltheme" data-t="${esc(t.id)}" aria-label="テーマを削除"><svg viewBox="0 0 24 24" width="18" height="18"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/></svg></button>
+      <input type="text" value="${esc(t.name)}" data-act="rename" data-t="${id}" aria-label="テーマ名">
+      <button class="mini" data-act="up" data-t="${id}" aria-label="左へ" ${i === 0 ? 'disabled' : ''}>←</button>
+      <button class="mini" data-act="down" data-t="${id}" aria-label="右へ" ${i === S.themes.length - 1 ? 'disabled' : ''}>→</button>
+      <button class="x" data-act="deltheme" data-t="${id}" aria-label="テーマを削除"><svg viewBox="0 0 24 24" width="18" height="18"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/></svg></button>
     </div>
-    <h4>YouTubeチャンネル</h4>${ch}
-    <form class="row" data-act="addch" data-t="${esc(t.id)}">
+    <h4>チャンネル</h4>${ch}
+    <form class="row" data-act="addch" data-t="${id}">
       <input type="text" name="q" placeholder="@ハンドル名 または チャンネルURL" autocomplete="off" required>
-      <button class="btn sm">追加</button></form>
-    <h4>Xのリスト</h4>${lk(t.xLinks, 'x')}
-    <form class="row" data-act="addx" data-t="${esc(t.id)}">
-      <input type="url" name="u" placeholder="https://x.com/i/lists/…" required>
-      <button class="btn sm">追加</button></form>
-    <h4>Instagramアカウント</h4>${lk(t.igLinks, 'ig')}
-    <form class="row" data-act="addig" data-t="${esc(t.id)}">
-      <input type="text" name="u" placeholder="ユーザー名 または プロフィールURL" autocomplete="off" required>
       <button class="btn sm">追加</button></form>
   </div>`;
 }
 
 function renderSettings() {
+  const nV = V.size, nH = hist().length;
+  const pend = allChannels().filter(c => !c.full).length;
   $('#sbody').innerHTML = `
   <div class="sec"><h3>テーマ（タブ）</h3>
-    <p class="note">テーマごとに、YouTubeチャンネル・Xのリスト・インスタのアカウントを登録します。</p>
+    <p class="note">テーマごとに、見たいYouTubeチャンネルを登録します。</p>
     ${S.themes.map(themeHtml).join('')}
     <form class="row" data-act="addtheme" style="margin-top:14px">
       <input type="text" name="n" placeholder="新しいテーマ名（例：料理）" required>
       <button class="btn sm">作成</button></form>
   </div>
+  <div class="sec"><h3>表示</h3>
+    <label class="chk"><input type="checkbox" id="hideShorts" ${S.hideShorts ? 'checked' : ''}> 3分以下の短い動画（ショート）を表示しない</label>
+    <label class="chk"><input type="checkbox" id="recs" ${S.recs ? 'checked' : ''}> 「最近見た動画に近い」を表示する</label>
+    <p class="note">おすすめは、このアプリで見た動画をもとに、登録したチャンネルの中からだけ選びます。</p>
+  </div>
+  <div class="sec"><h3>見た履歴</h3>
+    <p class="note">${nH}本の記録があります（このスマホの中だけ）。</p>
+    <button class="btn sm ghost" data-act="clearhist">履歴を消す</button>
+  </div>
+  <div class="sec"><h3>検索用データ</h3>
+    <p class="note">${nV}本の動画を保存済み${pend ? `（${pend}チャンネル分は次に開いたときに取得）` : ''}。1チャンネルにつき最新${FULL_PAGES * 50}本までです。</p>
+    <button class="btn sm ghost" data-act="reindex">保存し直す</button>
+  </div>
   <div class="sec"><h3>YouTube APIキー</h3>
-    <p class="note">YouTubeの新着を取ってくるのに必要です（無料）。キーはこのスマホの中だけに保存されます。</p>
+    <p class="note">動画の取得に必要です（無料）。キーはこのスマホの中だけに保存されます。</p>
     <div class="row"><input type="password" id="apiKey" value="${esc(S.apiKey)}" placeholder="AIza…" autocomplete="off">
       <button class="btn sm ghost" data-act="showkey">表示</button></div>
     <details><summary style="margin-top:10px;font-size:14px">APIキーの作り方</summary>
       <ol class="steps">
         <li>パソコンで <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">Google Cloud Console</a> を開き、Googleアカウントでログイン</li>
-        <li>上部の「プロジェクトを選択」→「新しいプロジェクト」で適当な名前で作成</li>
-        <li>「APIとサービス」→「ライブラリ」で「YouTube Data API v3」を検索して「有効にする」</li>
+        <li>「プロジェクトを選択」→「新しいプロジェクト」で作成</li>
+        <li>「APIとサービス」→「ライブラリ」で「YouTube Data API v3」を「有効にする」</li>
         <li>「APIとサービス」→「認証情報」→「認証情報を作成」→「APIキー」</li>
-        <li>作られたキーの「キーを制限」で、アプリの制限を「ウェブサイト」にしてこのアプリのアドレスを登録、APIの制限を「YouTube Data API v3」だけにする</li>
+        <li>APIの制限は「YouTube Data API v3」、アプリケーションの制限は「ウェブサイト」にしてこのアプリのアドレスを登録</li>
         <li>キーをコピーして上の欄に貼り付け</li>
       </ol></details>
   </div>
-  <div class="sec"><h3>表示</h3>
-    <label class="chk"><input type="checkbox" id="hideShorts" ${S.hideShorts ? 'checked' : ''}> 3分以下の短い動画（ショート）を表示しない</label>
-  </div>
   <div class="sec"><h3>バックアップ</h3>
-    <p class="note">設定をテキストでコピーして保存できます。機種変更のときは、貼り付けて「読み込む」。</p>
+    <p class="note">テーマとチャンネルの設定をテキストでコピーできます。機種変更のときは、貼り付けて「読み込む」。</p>
     <div class="row"><button class="btn sm ghost" data-act="export">設定をコピー</button></div>
     <textarea id="importBox" placeholder="ここにバックアップを貼り付け" style="margin-top:10px"></textarea>
     <div class="row"><button class="btn sm ghost" data-act="import">読み込む</button></div>
   </div>`;
-}
-
-function normIg(u) {
-  u = u.trim();
-  const m = u.match(/instagram\.com\/([\w.]+)/);
-  const name = (m ? m[1] : u.replace(/^@/, '')).replace(/\/$/, '');
-  if (!/^[\w.]+$/.test(name)) throw new Error('インスタのユーザー名かURLを入れてね');
-  return { name: '@' + name, url: 'https://www.instagram.com/' + name + '/' };
-}
-function normX(u) {
-  let url;
-  try { url = new URL(u.trim()); } catch { throw new Error('XのリストのURLを貼り付けてね'); }
-  if (!/(^|\.)(x|twitter)\.com$/.test(url.hostname)) throw new Error('x.com のURLを貼り付けてね');
-  url.hostname = 'x.com'; url.search = '';
-  return url.href;
 }
 
 async function onSettingsSubmit(e) {
@@ -342,7 +512,7 @@ async function onSettingsSubmit(e) {
   try {
     if (act === 'addtheme') {
       const id = uid();
-      S.themes.push({ id, name: f.n.value.trim(), channels: [], xLinks: [], igLinks: [] });
+      S.themes.push({ id, name: f.n.value.trim(), channels: [] });
       if (!S.current) S.current = id;
     } else if (act === 'addch') {
       S.apiKey = $('#apiKey').value.trim();
@@ -350,16 +520,11 @@ async function onSettingsSubmit(e) {
       btn.disabled = true; btn.textContent = '検索中…';
       const c = await resolveChannel(f.q.value);
       if (t.channels.some(x => x.id === c.id)) throw new Error('もう登録されています');
-      t.channels.push(c); dropCache(t.id);
+      const other = allChannels().find(x => x.id === c.id); // 別テーマで登録済みなら保存状況を引き継ぐ
+      if (other?.full) c.full = true;
+      t.channels.push(c);
+      const last = ls.get(LAST, {}); delete last[t.id]; ls.set(LAST, last);
       toast(c.title + ' を追加しました');
-    } else if (act === 'addx') {
-      const url = normX(f.u.value);
-      const name = prompt2(t, 'xLinks');
-      t.xLinks.push({ name, url });
-    } else if (act === 'addig') {
-      const l = normIg(f.u.value);
-      if (t.igLinks.some(x => x.url === l.url)) throw new Error('もう登録されています');
-      t.igLinks.push(l);
     }
     save(); renderSettings();
   } catch (err) {
@@ -367,24 +532,35 @@ async function onSettingsSubmit(e) {
     if (btn) { btn.disabled = false; btn.textContent = '追加'; }
   }
 }
-// X list label: theme name (+ number if several)
-function prompt2(t, k) { return t.name + (t[k].length ? ' ' + (t[k].length + 1) : ''); }
 
-function onSettingsClick(e) {
+async function onSettingsClick(e) {
   const b = e.target.closest('[data-act]'); if (!b || b.tagName === 'FORM' || b.tagName === 'INPUT') return;
   const act = b.dataset.act, t = S.themes.find(x => x.id === b.dataset.t);
   const i = S.themes.indexOf(t);
-  if (act === 'delch') { t.channels = t.channels.filter(c => c.id !== b.dataset.id); dropCache(t.id); }
-  else if (act === 'dellink') { t[b.dataset.kind === 'x' ? 'xLinks' : 'igLinks'].splice(+b.dataset.i, 1); }
-  else if (act === 'up' && i > 0) { S.themes.splice(i - 1, 0, S.themes.splice(i, 1)[0]); }
-  else if (act === 'down' && i < S.themes.length - 1) { S.themes.splice(i + 1, 0, S.themes.splice(i, 1)[0]); }
+  if (act === 'delch') {
+    t.channels = t.channels.filter(c => c.id !== b.dataset.id);
+    if (!allChannels().some(c => c.id === b.dataset.id)) await deleteChannelVideos(b.dataset.id);
+  }
+  else if (act === 'up' && i > 0) S.themes.splice(i - 1, 0, S.themes.splice(i, 1)[0]);
+  else if (act === 'down' && i < S.themes.length - 1) S.themes.splice(i + 1, 0, S.themes.splice(i, 1)[0]);
   else if (act === 'deltheme') {
     if (b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = '削除'; b.style.width = 'auto'; b.style.color = 'var(--acc)'; toast('もう一度押すと「' + t.name + '」を削除します'); return; }
-    S.themes.splice(i, 1); dropCache(t.id);
+    S.themes.splice(i, 1);
+    const keep = new Set(allChannels().map(c => c.id));
+    for (const c of t.channels) if (!keep.has(c.id)) await deleteChannelVideos(c.id);
   }
   else if (act === 'showkey') { const k = $('#apiKey'); k.type = k.type === 'password' ? 'text' : 'password'; return; }
+  else if (act === 'clearhist') {
+    if (b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = 'もう一度押すと消します'; return; }
+    ls.del(HIST); toast('履歴を消しました');
+  }
+  else if (act === 'reindex') {
+    allChannels().forEach(c => c.full = false); save();
+    toast('次に一覧を開いたときに保存し直します');
+    backfill();
+  }
   else if (act === 'export') {
-    const data = JSON.stringify({ ...S, apiKey: undefined });
+    const data = JSON.stringify({ themes: S.themes.map(t => ({ id: t.id, name: t.name, channels: t.channels.map(({ full, ...c }) => c) })), hideShorts: S.hideShorts, recs: S.recs });
     navigator.clipboard?.writeText(data).then(() => toast('コピーしました（APIキーは含みません）'), () => { $('#importBox').value = data; toast('下の欄に出力しました。長押しでコピーしてね'); });
     return;
   }
@@ -392,9 +568,9 @@ function onSettingsClick(e) {
     try {
       const d = JSON.parse($('#importBox').value);
       if (!Array.isArray(d.themes)) throw 0;
-      const key = S.apiKey;
-      S = Object.assign(defaults(), d, { apiKey: key });
-      S.themes.forEach(x => dropCache(x.id));
+      S = Object.assign(defaults(), d, { apiKey: S.apiKey, current: null });
+      S.themes.forEach(t => { t.channels ||= []; });
+      ls.del(LAST);
       toast('読み込みました');
     } catch { toast('バックアップの形式が正しくありません'); return; }
   }
@@ -402,14 +578,23 @@ function onSettingsClick(e) {
   save(); renderSettings();
 }
 
-/* ---------- events ---------- */
+/* ---------- 操作 ---------- */
 $('#tabs').addEventListener('click', e => { const b = e.target.closest('[data-id]'); if (b) selectTheme(b.dataset.id); });
 $('#main').addEventListener('click', e => {
   const v = e.target.closest('[data-v]'); if (v) return openPlayer(v.dataset.v);
+  const sc = e.target.closest('[data-scope]'); if (sc) { scope = sc.dataset.scope; qShown = 30; return render(); }
   const a = e.target.closest('[data-act]'); if (!a) return;
   if (a.dataset.act === 'settings') openSettings();
   if (a.dataset.act === 'more') { shown += 20; render(); }
+  if (a.dataset.act === 'qmore') { qShown += 30; renderResults(); }
 });
+let qT;
+$('#main').addEventListener('input', e => {
+  if (e.target.id !== 'q') return;
+  clearTimeout(qT); qT = setTimeout(() => { query = e.target.value; qShown = 30; renderResults(); }, 150);
+});
+$('#main').addEventListener('submit', e => { e.preventDefault(); $('#q')?.blur(); });
+$('#btnSearch').addEventListener('click', openSearch);
 $('#btnRefresh').addEventListener('click', () => refresh(true));
 $('#btnSettings').addEventListener('click', openSettings);
 $('#btnSClose').addEventListener('click', () => closeSettings());
@@ -419,27 +604,36 @@ $('#btnReplay').addEventListener('click', () => { $('#pend').hidden = true; play
 $('#sbody').addEventListener('submit', onSettingsSubmit);
 $('#sbody').addEventListener('click', onSettingsClick);
 $('#sbody').addEventListener('change', e => {
-  if (e.target.id === 'apiKey') { S.apiKey = e.target.value.trim(); save(); }
-  if (e.target.id === 'hideShorts') { S.hideShorts = e.target.checked; save(); }
-  if (e.target.dataset.act === 'rename') { const t = S.themes.find(x => x.id === e.target.dataset.t); t.name = e.target.value.trim() || '無題'; save(); }
+  const el = e.target;
+  if (el.id === 'apiKey') { S.apiKey = el.value.trim(); save(); }
+  if (el.id === 'hideShorts') { S.hideShorts = el.checked; save(); }
+  if (el.id === 'recs') { S.recs = el.checked; save(); }
+  if (el.dataset.act === 'rename') { const t = S.themes.find(x => x.id === el.dataset.t); t.name = el.value.trim() || '無題'; save(); }
 });
-window.addEventListener('popstate', () => { closePlayer(true); closeSettings(true); });
+// Androidの「戻る」で一番上の画面だけ閉じる
+window.addEventListener('popstate', () => {
+  if (!$('#player').hidden) return closePlayer(true);
+  if (!$('#settings').hidden) return closeSettings(true);
+  if (mode === 'search') return closeSearch(true);
+});
 
-// swipe between themes
+// 横スワイプでテーマ切り替え
 let sx = null, sy = 0;
 $('#main').addEventListener('touchstart', e => { sx = e.touches[0].clientX; sy = e.touches[0].clientY; }, { passive: true });
 $('#main').addEventListener('touchend', e => {
   if (sx === null) return;
+  if (e.target.closest('.rscroll')) { sx = null; return; }
   const dx = e.changedTouches[0].clientX - sx, dy = e.changedTouches[0].clientY - sy; sx = null;
   if (Math.abs(dx) < 70 || Math.abs(dy) > Math.abs(dx) * 0.6) return;
   const i = S.themes.indexOf(theme()), n = S.themes[i + (dx < 0 ? 1 : -1)];
   if (n) selectTheme(n.id);
 }, { passive: true });
 
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(false); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && mode === 'feed') refresh(false); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
 load();
 if (!S.current && S.themes[0]) S.current = S.themes[0].id;
-refresh(false);
+render();
+loadVideos().then(async () => { render(); await refresh(false); backfill(); });
 }
