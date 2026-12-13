@@ -32,6 +32,7 @@ main{max-width:720px;margin:0 auto;padding:12px 12px 40px;min-height:70vh}
 .v img{width:100%;height:100%;object-fit:cover;display:block}
 .v .dur{position:absolute;right:8px;bottom:8px;background:rgba(0,0,0,.8);color:#fff;font-size:12px;font-weight:600;padding:1px 6px;border-radius:4px}
 .v .live{background:var(--acc)}
+.v .seen{position:absolute;left:8px;bottom:8px;background:rgba(0,0,0,.75);color:#fff;font-size:12px;font-weight:600;padding:1px 6px;border-radius:4px}
 .v h3{font-size:15px;line-height:1.4;margin:8px 2px 2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .v p{margin:0 2px;font-size:13px;color:var(--sub)}
 @media(min-width:620px){.feed{grid-template-columns:repeat(2,minmax(0,1fr))}}
@@ -54,6 +55,7 @@ main{max-width:720px;margin:0 auto;padding:12px 12px 40px;min-height:70vh}
 .scope button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 #sres .note{font-size:13px;color:var(--sub);margin:10px 2px}
 .list{display:grid;gap:12px}
+.deep{margin-top:22px;padding-top:6px;border-top:1px solid var(--line)}
 .row-v{display:grid;grid-template-columns:42% minmax(0,1fr);gap:10px;align-items:start}
 .row-v h3{margin-top:0;font-size:14px}
 .row-v p{line-height:1.4}

@@ -3,9 +3,11 @@
 const API = 'https://www.googleapis.com/youtube/v3/';
 const KEY = 'myfeed.v1';          // 設定（テーマ・チャンネル）
 const LAST = 'myfeed.last';       // テーマごとの最終更新時刻
-const HIST = 'myfeed.hist';       // 見た動画の履歴
+const HIST = 'myfeed.hist';       // このアプリで見た動画の履歴
+const YTH = 'myfeed.ythist';      // 取り込んだ YouTube 本体の視聴履歴
 const TTL = 15 * 60 * 1000;
-const FULL_PAGES = 10;            // 検索用に1チャンネルあたり最大 50×10 本を保存
+const FULL_PAGES = 100;           // 検索用に1チャンネルあたり最大 50×100 本を保存
+const doneFull = c => c.full === FULL_PAGES;
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const uid = () => Math.random().toString(36).slice(2, 10);
@@ -40,28 +42,33 @@ let dbp;
 function db() {
   return dbp ||= new Promise(res => {
     try {
-      const r = indexedDB.open('myfeed', 1);
-      r.onupgradeneeded = () => r.result.createObjectStore('videos', { keyPath: 'id' });
-      r.onsuccess = () => res(r.result);
-      r.onerror = () => res(null);
+      const r = indexedDB.open('myfeed', 2);
+      const t = setTimeout(() => res(null), 4000); // 開けないときはメモリだけで動かす
+      r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains('videos')) r.result.createObjectStore('videos', { keyPath: 'id' }); };
+      r.onsuccess = () => { clearTimeout(t); r.result.onversionchange = () => r.result.close(); res(r.result); };
+      r.onerror = () => { clearTimeout(t); res(null); };
     } catch { res(null); }
   });
 }
 async function loadVideos() {
   const d = await db(); if (!d) return;
   await new Promise(res => {
-    const q = d.transaction('videos').objectStore('videos').getAll();
-    q.onsuccess = () => { q.result.forEach(v => V.set(v.id, v)); res(); };
-    q.onerror = res;
+    try {
+      const q = d.transaction('videos').objectStore('videos').getAll();
+      q.onsuccess = () => { q.result.forEach(v => V.set(v.id, v)); res(); };
+      q.onerror = res;
+    } catch { res(); }
   });
 }
 async function putVideos(list) {
   list.forEach(v => V.set(v.id, v));
   const d = await db(); if (!d || !list.length) return;
   await new Promise(res => {
-    const tx = d.transaction('videos', 'readwrite'), st = tx.objectStore('videos');
-    list.forEach(v => st.put(v));
-    tx.oncomplete = tx.onerror = res;
+    try {
+      const tx = d.transaction('videos', 'readwrite'), st = tx.objectStore('videos');
+      list.forEach(v => st.put(v));
+      tx.oncomplete = tx.onerror = res;
+    } catch { res(); }
   });
 }
 async function deleteChannelVideos(chId) {
@@ -69,9 +76,11 @@ async function deleteChannelVideos(chId) {
   ids.forEach(id => V.delete(id));
   const d = await db(); if (!d || !ids.length) return;
   await new Promise(res => {
-    const tx = d.transaction('videos', 'readwrite'), st = tx.objectStore('videos');
-    ids.forEach(id => st.delete(id));
-    tx.oncomplete = tx.onerror = res;
+    try {
+      const tx = d.transaction('videos', 'readwrite'), st = tx.objectStore('videos');
+      ids.forEach(id => st.delete(id));
+      tx.oncomplete = tx.onerror = res;
+    } catch { res(); }
   });
 }
 
@@ -123,12 +132,12 @@ function ago(iso) {
 }
 
 // 動画IDの一覧から詳細を取得して保存
-async function fetchDetails(ids) {
+async function fetchDetails(ids, keep = () => true) {
   const out = [];
   for (let i = 0; i < ids.length; i += 50) {
     const j = await yt('videos', { part: 'snippet,contentDetails,status,liveStreamingDetails', id: ids.slice(i, i + 50).join(',') });
     j.items?.forEach(v => {
-      if (v.status?.privacyStatus === 'private') return;
+      if (v.status?.privacyStatus === 'private' || !keep({ ch: v.snippet.channelId })) return;
       const live = v.snippet.liveBroadcastContent;
       out.push({
         id: v.id, ch: v.snippet.channelId, chTitle: v.snippet.channelTitle,
@@ -151,21 +160,20 @@ async function fetchDetails(ids) {
 // 1チャンネル分を更新。full=true なら過去の動画もさかのぼって保存（検索用）
 async function updateChannel(c, full) {
   const known = id => V.has(id);
-  const ids = [];
   let token = '', pages = full ? FULL_PAGES : 1;
   for (let p = 0; p < pages; p++) {
     const j = await yt('playlistItems', { part: 'contentDetails', playlistId: c.uploads, maxResults: full ? 50 : 20, ...(token ? { pageToken: token } : {}) });
     const page = (j.items || []).map(i => i.contentDetails?.videoId).filter(Boolean);
-    page.forEach(id => {
-      const v = V.get(id);
-      if (!v || v.live || v.sched) ids.push(id); // 新しい動画と、ライブ状態が変わりうる動画
-    });
+    // 新しい動画と、ライブ状態が変わりうる動画だけ詳細を取る（ページごとに保存するので途中で閉じても無駄にならない）
+    const ids = page.filter(id => { const v = V.get(id); return !v || v.live || v.sched; });
+    const wasKnown = page.every(known);
+    if (ids.length) await fetchDetails(ids);
+    if (full) { progress.pages++; updProg(); }
     token = j.nextPageToken;
     if (!token) break;
-    if (!full && page.every(known)) break;
+    if (!full && wasKnown) break;
   }
-  if (ids.length) await fetchDetails([...new Set(ids)]);
-  if (full) { c.full = true; save(); }
+  if (full) { c.full = FULL_PAGES; save(); }
 }
 
 /* ---------- 検索・おすすめ用の文字処理 ---------- */
@@ -194,13 +202,31 @@ const pool = (chIds) => [...V.values()].filter(v => chIds.has(v.ch) && !(S.hideS
 
 /* ---------- 見た履歴とおすすめ ---------- */
 const hist = () => ls.get(HIST, []);
-function addHist(id) { ls.set(HIST, [id, ...hist().filter(x => x !== id)].slice(0, 60)); }
+const ytHist = () => ls.get(YTH, []);   // Googleデータエクスポートから取り込んだ YouTube 本体の履歴（新しい順）
+let W = null;
+const watched = () => W ||= new Set([...hist(), ...ytHist()]);
+function addHist(id) { ls.set(HIST, [id, ...hist().filter(x => x !== id)].slice(0, 60)); W = null; }
+
+// 取り込んだファイル（JSON でも HTML でも）から動画IDを新しい順に取り出す
+async function importYtHistory(file) {
+  const text = await file.text();
+  const ids = [];
+  for (const m of text.matchAll(/watch\?v(?:=|\\u003d)([\w-]{11})/g)) if (!ids.includes(m[1])) { ids.push(m[1]); if (ids.length >= 1000) break; }
+  if (!ids.length) throw new Error('ファイルの中に YouTube の視聴履歴が見つかりませんでした');
+  if (!S.apiKey) throw new Error('先にYouTube APIキーを入れてね');
+  // 保存していない動画は詳細を取得（登録チャンネルの動画だけ残す）
+  const reg = new Set(allChannels().map(c => c.id));
+  const need = ids.filter(id => !V.has(id));
+  await fetchDetails(need, v => reg.has(v.ch));
+  ls.set(YTH, ids); W = null;
+  return { total: ids.length, mine: ids.filter(id => V.get(id) && reg.has(V.get(id).ch)).length };
+}
 
 function recommend(t) {
   if (!S.recs) return [];
   const chIds = new Set(t.channels.map(c => c.id));
-  const watchedAll = new Set(hist());
-  const seen = hist().map(id => V.get(id)).filter(v => v && chIds.has(v.ch)).slice(0, 12);
+  const watchedAll = watched();
+  const seen = [...new Set([...hist(), ...ytHist()])].map(id => V.get(id)).filter(v => v && chIds.has(v.ch)).slice(0, 20);
   if (!seen.length) return [];
   const cands = pool(chIds).filter(v => !watchedAll.has(v.id) && !v.sched);
   if (cands.length < 5) return [];
@@ -211,7 +237,7 @@ function recommend(t) {
   const N = all.length, idf = w => { const d = df.get(w) || 1; return d > N * 0.5 ? 0 : Math.log(1 + N / d); };
   // 最近見たものほど強く
   const prof = new Map();
-  seen.forEach((v, i) => { const k = Math.pow(0.8, i); vec(v).forEach((x, w) => prof.set(w, (prof.get(w) || 0) + x * k * idf(w))); });
+  seen.forEach((v, i) => { const k = Math.pow(0.88, i); vec(v).forEach((x, w) => prof.set(w, (prof.get(w) || 0) + x * k * idf(w))); });
   const now = Date.now();
   const scored = cands.map(v => {
     let s = 0; const hit = [];
@@ -231,7 +257,7 @@ function recommend(t) {
 
 /* ---------- 画面 ---------- */
 let loading = false, shown = 20, mode = 'feed', scope = 'theme', query = '', qShown = 30;
-const progress = { on: false, done: 0, total: 0 };
+const progress = { on: false, done: 0, total: 0, pages: 0 };
 
 function renderTabs() {
   const tabs = $('#tabs');
@@ -249,7 +275,7 @@ function badge(v) {
 function when(v) {
   return v.sched ? new Date(v.sched).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' 開始予定' : ago(v.at);
 }
-const thumb = v => `<div class="th">${v.thumb ? `<img loading="lazy" src="${esc(v.thumb)}" alt="">` : ''}${badge(v)}</div>`;
+const thumb = v => `<div class="th">${v.thumb ? `<img loading="lazy" src="${esc(v.thumb)}" alt="">` : ''}${badge(v)}${watched().has(v.id) ? '<span class="seen">視聴済み</span>' : ''}</div>`;
 const videoHtml = v => `<button class="v" data-v="${esc(v.id)}">${thumb(v)}<h3>${esc(v.title)}</h3><p>${esc(v.chTitle)} ・ ${esc(when(v))}</p></button>`;
 const rowHtml = v => `<button class="v row-v" data-v="${esc(v.id)}">${thumb(v)}<div><h3>${esc(v.title)}</h3><p>${esc(v.chTitle)}<br>${esc(when(v))}</p></div></button>`;
 const recHtml = o => `<button class="v rec" data-v="${esc(o.v.id)}">${thumb(o.v)}<h3>${esc(o.v.title)}</h3><p>${esc(o.v.chTitle)}</p></button>`;
@@ -283,11 +309,13 @@ function renderResults() {
   const box = $('#sres'); if (!box) return;
   const t = theme();
   const chIds = new Set(scope === 'all' ? allChannels().map(c => c.id) : (t?.channels || []).map(c => c.id));
-  const ps = progress.on ? `<p class="note">検索用に過去の動画を保存中…（${progress.done}/${progress.total}チャンネル）</p>` : '';
+  const ps = `<p class="note" id="sprog"${progress.on ? '' : ' hidden'}>${esc(progText())}</p>`;
   const terms = norm(query).split(/\s+/).filter(Boolean);
   if (!terms.length) {
-    const n = pool(chIds).length;
-    box.innerHTML = ps + `<p class="note">${n}本の動画から探せます。タイトル・タグ・説明文が対象です。</p>`;
+    const p = pool(chIds);
+    const old = p.reduce((m, v) => v.at < m ? v.at : m, '9999');
+    const since = p.length ? `（${new Date(old).getFullYear()}年${new Date(old).getMonth() + 1}月以降の動画）` : '';
+    box.innerHTML = ps + `<p class="note">${p.length}本の動画から探せます${since}。タイトル・タグ・説明文が対象です。</p>`;
     return;
   }
   const res = [];
@@ -299,9 +327,40 @@ function renderResults() {
     res.push([sc, v]);
   });
   res.sort((a, b) => b[0] - a[0] || new Date(b[1].at) - new Date(a[1].at));
+  const nCh = chIds.size;
   box.innerHTML = ps + `<p class="note">${res.length}件</p>` +
     (res.length ? `<div class="list">${res.slice(0, qShown).map(r => rowHtml(r[1])).join('')}</div>` : '') +
-    (res.length > qShown ? `<button class="btn ghost more" data-act="qmore">もっと見る</button>` : '');
+    (res.length > qShown ? `<button class="btn ghost more" data-act="qmore">もっと見る</button>` : '') +
+    `<div class="deep"><p class="note">見つからないときは、YouTube側で${scope === 'all' ? 'すべての登録チャンネル' : 'このテーマのチャンネル'}の中だけを検索できます${nCh > 10 ? '（10チャンネルまで。テーマを絞ってね）' : ''}。</p>
+     <button class="btn ghost sm" data-act="deep" ${nCh > 10 || !nCh || deepBusy ? 'disabled' : ''}>${deepBusy ? '探しています…' : 'YouTubeで古い動画も探す'}</button></div>`;
+}
+function progText() {
+  return `検索用に過去の動画を保存中…（${progress.done}/${progress.total}チャンネル、${progress.pages * 50}本ぶん確認済み）`;
+}
+function updProg() {
+  const el = $('#sprog'); if (!el) return;
+  el.hidden = !progress.on; el.textContent = progText();
+}
+
+// 登録チャンネルの中だけを YouTube 側で検索（1チャンネルにつき無料枠を100使う）
+let deepBusy = false;
+async function deepSearch() {
+  const q = query.trim(); if (!q || deepBusy) return;
+  const t = theme();
+  const chs = scope === 'all' ? allChannels() : (t?.channels || []);
+  if (!chs.length || chs.length > 10) return;
+  deepBusy = true; renderResults();
+  let added = 0, err = '';
+  for (const c of chs) {
+    try {
+      const j = await yt('search', { part: 'id', channelId: c.id, q, type: 'video', maxResults: 25 });
+      const ids = (j.items || []).map(i => i.id?.videoId).filter(id => id && !V.has(id));
+      if (ids.length) added += (await fetchDetails(ids)).length;
+    } catch (e) { err = e.message; if (e.reason === 'quotaExceeded') break; }
+  }
+  deepBusy = false;
+  toast(err && !added ? err : added ? `${added}本の動画を新しく見つけました` : '新しい動画は見つかりませんでした');
+  renderResults();
 }
 
 let lastErr = '';
@@ -344,14 +403,14 @@ async function refresh(force) {
 // 検索用に、まだ過去分を保存していないチャンネルを順番に取得
 async function backfill() {
   if (progress.on || !S.apiKey) return;
-  const todo = allChannels().filter(c => !c.full);
+  const todo = allChannels().filter(c => !doneFull(c));
   if (!todo.length) return;
-  Object.assign(progress, { on: true, done: 0, total: todo.length });
-  renderResults();
+  Object.assign(progress, { on: true, done: 0, total: todo.length, pages: 0 });
+  updProg();
   for (const c of todo) {
     try { await updateChannel(c, true); }
     catch (e) { if (e.reason === 'quotaExceeded' || e.reason === 'keyInvalid') break; }
-    progress.done++; renderResults();
+    progress.done++; updProg();
   }
   progress.on = false;
   render();
@@ -460,7 +519,7 @@ function themeHtml(t, i) {
 
 function renderSettings() {
   const nV = V.size, nH = hist().length;
-  const pend = allChannels().filter(c => !c.full).length;
+  const pend = allChannels().filter(c => !doneFull(c)).length;
   $('#sbody').innerHTML = `
   <div class="sec"><h3>テーマ（タブ）</h3>
     <p class="note">テーマごとに、見たいYouTubeチャンネルを登録します。</p>
@@ -472,14 +531,19 @@ function renderSettings() {
   <div class="sec"><h3>表示</h3>
     <label class="chk"><input type="checkbox" id="hideShorts" ${S.hideShorts ? 'checked' : ''}> 3分以下の短い動画（ショート）を表示しない</label>
     <label class="chk"><input type="checkbox" id="recs" ${S.recs ? 'checked' : ''}> 「最近見た動画に近い」を表示する</label>
-    <p class="note">おすすめは、このアプリで見た動画をもとに、登録したチャンネルの中からだけ選びます。</p>
+    <p class="note">おすすめは、見た動画をもとに、登録したチャンネルの中からだけ選びます。</p>
   </div>
   <div class="sec"><h3>見た履歴</h3>
-    <p class="note">${nH}本の記録があります（このスマホの中だけ）。</p>
+    <p class="note">このアプリで見た動画：${nH}本。YouTube本体から取り込んだ履歴：${ytHist().length}本（このスマホの中だけに保存）。</p>
     <button class="btn sm ghost" data-act="clearhist">履歴を消す</button>
   </div>
+  <div class="sec"><h3>YouTube本体の視聴履歴を取り込む</h3>
+    <p class="note">Googleのデータエクスポート（Google Takeout）で書き出した視聴履歴のファイル（watch-history.json または watch-history.html）を選ぶと、おすすめと「視聴済み」の表示に使います。登録していないチャンネルの履歴は使いません。取り込むたびに前回分と入れ替わります。</p>
+    <label class="btn sm ghost" for="ythFile">ファイルを選ぶ</label>
+    <input type="file" id="ythFile" accept=".json,.html,application/json,text/html" hidden>
+  </div>
   <div class="sec"><h3>検索用データ</h3>
-    <p class="note">${nV}本の動画を保存済み${pend ? `（${pend}チャンネル分は次に開いたときに取得）` : ''}。1チャンネルにつき最新${FULL_PAGES * 50}本までです。</p>
+    <p class="note">${nV}本の動画を保存済み${pend ? `（${pend}チャンネル分は次に開いたときに取得）` : ''}。1チャンネルにつき最新${FULL_PAGES * 50}本まで保存します。それより古い動画は、検索画面の「YouTubeで古い動画も探す」で探せます。</p>
     <button class="btn sm ghost" data-act="reindex">保存し直す</button>
   </div>
   <div class="sec"><h3>YouTube APIキー</h3>
@@ -521,7 +585,7 @@ async function onSettingsSubmit(e) {
       const c = await resolveChannel(f.q.value);
       if (t.channels.some(x => x.id === c.id)) throw new Error('もう登録されています');
       const other = allChannels().find(x => x.id === c.id); // 別テーマで登録済みなら保存状況を引き継ぐ
-      if (other?.full) c.full = true;
+      if (other?.full) c.full = other.full;
       t.channels.push(c);
       const last = ls.get(LAST, {}); delete last[t.id]; ls.set(LAST, last);
       toast(c.title + ' を追加しました');
@@ -552,7 +616,7 @@ async function onSettingsClick(e) {
   else if (act === 'showkey') { const k = $('#apiKey'); k.type = k.type === 'password' ? 'text' : 'password'; return; }
   else if (act === 'clearhist') {
     if (b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = 'もう一度押すと消します'; return; }
-    ls.del(HIST); toast('履歴を消しました');
+    ls.del(HIST); ls.del(YTH); W = null; toast('履歴を消しました');
   }
   else if (act === 'reindex') {
     allChannels().forEach(c => c.full = false); save();
@@ -587,6 +651,7 @@ $('#main').addEventListener('click', e => {
   if (a.dataset.act === 'settings') openSettings();
   if (a.dataset.act === 'more') { shown += 20; render(); }
   if (a.dataset.act === 'qmore') { qShown += 30; renderResults(); }
+  if (a.dataset.act === 'deep') deepSearch();
 });
 let qT;
 $('#main').addEventListener('input', e => {
@@ -603,8 +668,17 @@ $('#btnClose2').addEventListener('click', () => closePlayer());
 $('#btnReplay').addEventListener('click', () => { $('#pend').hidden = true; player?.seekTo(0); player?.playVideo(); });
 $('#sbody').addEventListener('submit', onSettingsSubmit);
 $('#sbody').addEventListener('click', onSettingsClick);
-$('#sbody').addEventListener('change', e => {
+$('#sbody').addEventListener('change', async e => {
   const el = e.target;
+  if (el.id === 'ythFile' && el.files[0]) {
+    const label = $('label[for=ythFile]'); label.textContent = '読み込み中…';
+    try {
+      const r = await importYtHistory(el.files[0]);
+      toast(`${r.total}本の履歴を取り込みました（登録チャンネルの動画は${r.mine}本）`);
+    } catch (err) { toast(err.message); }
+    renderSettings();
+    return;
+  }
   if (el.id === 'apiKey') { S.apiKey = el.value.trim(); save(); }
   if (el.id === 'hideShorts') { S.hideShorts = el.checked; save(); }
   if (el.id === 'recs') { S.recs = el.checked; save(); }
