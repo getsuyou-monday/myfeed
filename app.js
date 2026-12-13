@@ -5,6 +5,7 @@ const KEY = 'myfeed.v1';          // 設定（テーマ・チャンネル）
 const LAST = 'myfeed.last';       // テーマごとの最終更新時刻
 const HIST = 'myfeed.hist';       // このアプリで見た動画の履歴
 const YTH = 'myfeed.ythist';      // 取り込んだ YouTube 本体の視聴履歴
+const POS = 'myfeed.pos';         // 動画ごとの再生位置（続きから再生用）
 const TTL = 15 * 60 * 1000;
 const FULL_PAGES = 100;           // 検索用に1チャンネルあたり最大 50×100 本を保存
 const doneFull = c => c.full === FULL_PAGES;
@@ -18,7 +19,7 @@ const ls = {
 };
 
 /* ---------- 設定 ---------- */
-const defaults = () => ({ apiKey: '', hideShorts: true, recs: true, current: null, themes: [] });
+const defaults = () => ({ apiKey: '', hideShorts: true, recs: true, view: 'new', current: null, themes: [] });
 let S;
 function load() {
   S = Object.assign(defaults(), ls.get(KEY, {}));
@@ -207,6 +208,18 @@ let W = null;
 const watched = () => W ||= new Set([...hist(), ...ytHist()]);
 function addHist(id) { ls.set(HIST, [id, ...hist().filter(x => x !== id)].slice(0, 60)); W = null; }
 
+// 再生位置：{ id: 秒 }。見終わったら消す。最大300本
+let P = null;
+const posAll = () => P ||= ls.get(POS, {});
+const posOf = id => posAll()[id] || 0;
+function setPos(id, sec, dur) {
+  const m = posAll();
+  delete m[id];
+  if (sec >= 10 && !(dur && sec > dur - 20)) m[id] = Math.floor(sec); // 最初の10秒未満・残り20秒以内は記録しない
+  const keys = Object.keys(m); if (keys.length > 300) delete m[keys[0]];
+  ls.set(POS, m);
+}
+
 // 取り込んだファイル（JSON でも HTML でも）から動画IDを新しい順に取り出す
 async function importYtHistory(file) {
   const text = await file.text();
@@ -222,35 +235,45 @@ async function importYtHistory(file) {
   return { total: ids.length, mine: ids.filter(id => V.get(id) && reg.has(V.get(id).ch)).length };
 }
 
-function recommend(t) {
-  if (!S.recs) return [];
-  const chIds = new Set(t.channels.map(c => c.id));
-  const watchedAll = watched();
+// 視聴履歴から「好み」を作り、動画ごとの近さを返す（履歴がなければ null）
+let tasteCache = { key: '', val: null };
+function taste(chIds) {
+  const key = [...chIds].sort().join() + '|' + watched().size + '|' + hist()[0] + '|' + V.size + '|' + S.hideShorts;
+  if (tasteCache.key === key) return tasteCache.val;
+  let val = null;
   const seen = [...new Set([...hist(), ...ytHist()])].map(id => V.get(id)).filter(v => v && chIds.has(v.ch)).slice(0, 20);
-  if (!seen.length) return [];
-  const cands = pool(chIds).filter(v => !watchedAll.has(v.id) && !v.sched);
-  if (cands.length < 5) return [];
-  // 言葉の珍しさ（どの動画にも出てくる言葉は重視しない）
-  const df = new Map();
-  const all = cands.concat(seen);
-  all.forEach(v => vec(v).forEach((_, w) => df.set(w, (df.get(w) || 0) + 1)));
-  const N = all.length, idf = w => { const d = df.get(w) || 1; return d > N * 0.5 ? 0 : Math.log(1 + N / d); };
-  // 最近見たものほど強く
-  const prof = new Map();
-  seen.forEach((v, i) => { const k = Math.pow(0.88, i); vec(v).forEach((x, w) => prof.set(w, (prof.get(w) || 0) + x * k * idf(w))); });
-  const now = Date.now();
-  const scored = cands.map(v => {
-    let s = 0; const hit = [];
-    vec(v).forEach((x, w) => { const p = prof.get(w); if (p) { const g = p * x * idf(w); s += g; hit.push([w, g]); } });
-    s /= Math.sqrt(vec(v).size + 6);
-    s *= 1 + 0.3 * Math.exp(-(now - new Date(v.at)) / 864e5 / 60);
-    return { v, s, hit };
+  if (seen.length) {
+    // 言葉の珍しさ（どの動画にも出てくる言葉は重視しない）
+    const all = pool(chIds), df = new Map();
+    all.forEach(v => vec(v).forEach((_, w) => df.set(w, (df.get(w) || 0) + 1)));
+    const N = all.length || 1, idf = w => { const d = df.get(w) || 1; return d > N * 0.5 ? 0 : Math.log(1 + N / d); };
+    // 最近見たものほど強く
+    const prof = new Map();
+    seen.forEach((v, i) => { const k = Math.pow(0.88, i); vec(v).forEach((x, w) => prof.set(w, (prof.get(w) || 0) + x * k * idf(w))); });
+    val = v => {
+      let s = 0;
+      vec(v).forEach((x, w) => { const p = prof.get(w); if (p) s += p * x * idf(w); });
+      return s / Math.sqrt(vec(v).size + 6);
+    };
+  }
+  tasteCache = { key, val };
+  return val;
+}
+
+function recommend(t, limit = 60) {
+  const chIds = new Set(t.channels.map(c => c.id));
+  const sim = taste(chIds); if (!sim) return [];
+  const w = watched(), now = Date.now();
+  const scored = pool(chIds).filter(v => !w.has(v.id) && !v.sched).map(v => {
+    const s = sim(v) * (1 + 0.3 * Math.exp(-(now - new Date(v.at)) / 864e5 / 60));
+    return { v, s };
   }).filter(o => o.s > 0.4).sort((a, b) => b.s - a.s);
-  const per = new Map(), out = [];
+  // 同じチャンネルばかりにならないように
+  const per = new Map(), out = [], cap = Math.max(3, Math.ceil(limit / Math.max(1, chIds.size)));
   for (const o of scored) {
-    const n = per.get(o.v.ch) || 0; if (n >= 3) continue;
+    const n = per.get(o.v.ch) || 0; if (n >= cap) continue;
     per.set(o.v.ch, n + 1); out.push(o);
-    if (out.length >= 8) break;
+    if (out.length >= limit) break;
   }
   return out;
 }
@@ -275,10 +298,14 @@ function badge(v) {
 function when(v) {
   return v.sched ? new Date(v.sched).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' 開始予定' : ago(v.at);
 }
-const thumb = v => `<div class="th">${v.thumb ? `<img loading="lazy" src="${esc(v.thumb)}" alt="">` : ''}${badge(v)}${watched().has(v.id) ? '<span class="seen">視聴済み</span>' : ''}</div>`;
+// 途中まで見た動画は赤いバー、見終わった動画は「視聴済み」
+function thumb(v) {
+  const p = posOf(v.id), pct = p && v.dur ? Math.min(100, p / v.dur * 100) : 0;
+  const mark = pct ? `<span class="bar"><i style="width:${pct.toFixed(1)}%"></i></span>` : watched().has(v.id) ? '<span class="seen">視聴済み</span>' : '';
+  return `<div class="th">${v.thumb ? `<img loading="lazy" src="${esc(v.thumb)}" alt="">` : ''}${badge(v)}${mark}</div>`;
+}
 const videoHtml = v => `<button class="v" data-v="${esc(v.id)}">${thumb(v)}<h3>${esc(v.title)}</h3><p>${esc(v.chTitle)} ・ ${esc(when(v))}</p></button>`;
 const rowHtml = v => `<button class="v row-v" data-v="${esc(v.id)}">${thumb(v)}<div><h3>${esc(v.title)}</h3><p>${esc(v.chTitle)}<br>${esc(when(v))}</p></div></button>`;
-const recHtml = o => `<button class="v rec" data-v="${esc(o.v.id)}">${thumb(o.v)}<h3>${esc(o.v.title)}</h3><p>${esc(o.v.chTitle)}</p></button>`;
 
 function feedHtml(t, err) {
   let html = '';
@@ -286,10 +313,17 @@ function feedHtml(t, err) {
   if (!t.channels.length) return html + `<div class="empty"><p>このテーマにはまだチャンネルが登録されていません。</p><button class="btn ghost" data-act="settings">チャンネルを追加</button></div>`;
   if (!S.apiKey) return html + `<div class="empty"><p>新着を表示するには、設定でAPIキーを入れてね。</p><button class="btn ghost" data-act="settings">設定を開く</button></div>`;
   const chIds = new Set(t.channels.map(c => c.id));
-  const items = pool(chIds).sort((a, b) => new Date(b.at) - new Date(a.at));
-  if (!items.length) return html + `<div class="empty"><p>${loading ? '読み込み中…' : '更新ボタンで読み込みます'}</p></div>`;
-  const recs = recommend(t);
-  if (recs.length) html += `<section class="recs"><h2>最近見た動画に近い</h2><div class="rscroll">${recs.map(recHtml).join('')}</div></section><h2 class="sub">新着</h2>`;
+  const latest = pool(chIds).sort((a, b) => new Date(b.at) - new Date(a.at));
+  if (!latest.length) return html + `<div class="empty"><p>${loading ? '読み込み中…' : '更新ボタンで読み込みます'}</p></div>`;
+  const view = S.recs ? S.view : 'new';
+  if (S.recs) html += `<div class="seg" role="tablist" aria-label="表示">
+      <button role="tab" data-view="new" aria-selected="${view === 'new'}">新着</button>
+      <button role="tab" data-view="recs" aria-selected="${view === 'recs'}">おすすめ</button></div>`;
+  let items = latest;
+  if (view === 'recs') {
+    items = recommend(t).map(o => o.v);
+    if (!items.length) return html + `<div class="empty"><p>${taste(chIds) ? '似ている動画が見つかりませんでした。' : 'このテーマの動画をまだ見ていません。何本か見ると、ここに似ている動画が並びます。'}</p></div>`;
+  }
   html += `<div class="feed">${items.slice(0, shown).map(videoHtml).join('')}</div>`;
   if (items.length > shown) html += `<button class="btn ghost more" data-act="more">もっと見る</button>`;
   return html;
@@ -326,6 +360,12 @@ function renderResults() {
     let sc = 0; terms.forEach(w => { sc += 1 + (ti.includes(w) ? 4 : 0) + (tg.includes(w) ? 2 : 0); });
     res.push([sc, v]);
   });
+  // 視聴履歴に近い動画を上に（言葉の一致を優先しつつ、好みで並べ替え）
+  const sim = taste(chIds);
+  if (sim && res.length > 1) {
+    const ss = res.map(r => sim(r[1])), mx = Math.max(...ss) || 1;
+    res.forEach((r, i) => { r[0] += 5 * ss[i] / mx; });
+  }
   res.sort((a, b) => b[0] - a[0] || new Date(b[1].at) - new Date(a[1].at));
   const nCh = chIds.size;
   box.innerHTML = ps + `<p class="note">${res.length}件</p>` +
@@ -448,24 +488,38 @@ function loadYTApi() {
     document.head.appendChild(s);
   });
 }
+// 再生中は5秒ごとに位置を記録
+let posT = null;
+function savePos() {
+  if (!player?.getCurrentTime || !currentVid) return;
+  try {
+    const v = V.get(currentVid);
+    setPos(currentVid, player.getCurrentTime(), v?.dur || player.getDuration?.());
+  } catch {}
+}
 async function openPlayer(id) {
   const v = V.get(id); if (!v) return;
   currentVid = id;
   addHist(id);
+  const start = v.live ? 0 : posOf(id);
   $('#ptitle').textContent = v.title;
-  $('#pch').textContent = v.chTitle + ' ・ ' + when(v);
+  $('#pch').textContent = v.chTitle + ' ・ ' + when(v) + (start ? ` ・ ${fmtDur(start)}から再生` : '');
   $('#pend').hidden = true; $('#perr').hidden = true;
   $('#player').hidden = false;
   document.body.style.overflow = 'hidden';
   history.pushState({ player: 1 }, '');
   await loadYTApi();
-  if (player) { player.loadVideoById(id); return; }
+  clearInterval(posT); posT = setInterval(savePos, 5000);
+  if (player) { player.loadVideoById({ videoId: id, startSeconds: start }); return; }
   player = new YT.Player('ytp', {
     host: 'https://www.youtube-nocookie.com',
     videoId: id,
-    playerVars: { autoplay: 1, playsinline: 1, rel: 0, modestbranding: 1, iv_load_policy: 3 },
+    playerVars: { autoplay: 1, playsinline: 1, rel: 0, modestbranding: 1, iv_load_policy: 3, fs: 1, start },
     events: {
-      onStateChange: e => { if (e.data === 0) $('#pend').hidden = false; },
+      onStateChange: e => {
+        if (e.data === 0) { setPos(currentVid, 0); $('#pend').hidden = false; exitFull(); }
+        if (e.data === 2) savePos(); // 一時停止したとき
+      },
       onError: () => {
         const el = $('#perr');
         el.innerHTML = 'この動画はアプリ内で再生できない設定になっています。<br><a href="https://www.youtube.com/watch?v=' + encodeURIComponent(currentVid) + '" target="_blank" rel="noopener">YouTubeで開く</a>（おすすめが表示される点に注意）';
@@ -474,8 +528,24 @@ async function openPlayer(id) {
     }
   });
 }
+// 自前の全画面ボタン：動画部分を全画面にして横向きに固定
+async function enterFull() {
+  const el = $('.pframe');
+  try {
+    await (el.requestFullscreen ? el.requestFullscreen({ navigationUI: 'hide' }) : el.webkitRequestFullscreen());
+    try { await screen.orientation.lock('landscape'); } catch {}
+  } catch { toast('この端末では全画面にできませんでした。スマホを横に向けてみてね'); }
+}
+function exitFull() {
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+}
+document.addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement) { try { screen.orientation.unlock(); } catch {} }
+});
+
 function closePlayer(fromPop) {
   if ($('#player').hidden) return;
+  savePos(); clearInterval(posT); exitFull();
   try { player?.stopVideo(); } catch {}
   $('#player').hidden = true;
   document.body.style.overflow = '';
@@ -530,7 +600,7 @@ function renderSettings() {
   </div>
   <div class="sec"><h3>表示</h3>
     <label class="chk"><input type="checkbox" id="hideShorts" ${S.hideShorts ? 'checked' : ''}> 3分以下の短い動画（ショート）を表示しない</label>
-    <label class="chk"><input type="checkbox" id="recs" ${S.recs ? 'checked' : ''}> 「最近見た動画に近い」を表示する</label>
+    <label class="chk"><input type="checkbox" id="recs" ${S.recs ? 'checked' : ''}> 「おすすめ」タブを表示する</label>
     <p class="note">おすすめは、見た動画をもとに、登録したチャンネルの中からだけ選びます。</p>
   </div>
   <div class="sec"><h3>見た履歴</h3>
@@ -647,6 +717,7 @@ $('#tabs').addEventListener('click', e => { const b = e.target.closest('[data-id
 $('#main').addEventListener('click', e => {
   const v = e.target.closest('[data-v]'); if (v) return openPlayer(v.dataset.v);
   const sc = e.target.closest('[data-scope]'); if (sc) { scope = sc.dataset.scope; qShown = 30; return render(); }
+  const vw = e.target.closest('[data-view]'); if (vw) { S.view = vw.dataset.view; shown = 20; save(); window.scrollTo(0, 0); return render(); }
   const a = e.target.closest('[data-act]'); if (!a) return;
   if (a.dataset.act === 'settings') openSettings();
   if (a.dataset.act === 'more') { shown += 20; render(); }
@@ -665,6 +736,7 @@ $('#btnSettings').addEventListener('click', openSettings);
 $('#btnSClose').addEventListener('click', () => closeSettings());
 $('#btnClose').addEventListener('click', () => closePlayer());
 $('#btnClose2').addEventListener('click', () => closePlayer());
+$('#btnFull').addEventListener('click', enterFull);
 $('#btnReplay').addEventListener('click', () => { $('#pend').hidden = true; player?.seekTo(0); player?.playVideo(); });
 $('#sbody').addEventListener('submit', onSettingsSubmit);
 $('#sbody').addEventListener('click', onSettingsClick);
